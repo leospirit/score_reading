@@ -3,6 +3,7 @@ import sys
 import logging
 import json
 import base64
+import csv
 import threading
 import re
 import time
@@ -10,11 +11,17 @@ import uuid
 import gzip
 import hmac
 import shutil
+import tempfile
 from collections import Counter
 from typing import Any, Dict, Optional
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 import requests
+try:
+    from qcloud_cos import CosConfig, CosS3Client
+except Exception:  # pragma: no cover - optional dependency
+    CosConfig = None  # type: ignore[assignment]
+    CosS3Client = None  # type: ignore[assignment]
 
 # Fix import path to prioritize backend src (inside score_reading) over frontend src
 # This is crucial because both have a 'src' folder
@@ -147,7 +154,6 @@ class TeacherPhraseCreateRequest(BaseModel):
 class TeacherPhraseUseRequest(BaseModel):
     phrase_id: str
 
-
 class ScriptReferenceRequest(BaseModel):
     text: str
     wait: bool = False
@@ -171,6 +177,7 @@ class WordClipJobRequest(BaseModel):
     clip_seconds: float = 5.0
     source: str = "youglish"
     include_cambridge: bool = True
+
 
 class AnalyticsPgSyncRequest(BaseModel):
     dry_run: bool = False
@@ -217,9 +224,17 @@ WORD_CLIP_PO_TOKEN_PATH = Path("data/yt_po_tokens.json")
 TEACHER_PHRASE_BANK_PATH = Path("data/teacher_phrase_bank.json")
 TEACHER_PHRASE_BANK_LOCK = threading.Lock()
 TEACHER_PHRASE_CATEGORIES = {"praise", "issue", "advice", "encourage"}
+SOS_LIBRARY_ROOT = Path(str(os.getenv("SOS_LIBRARY_ROOT", "data/sos_assets_english_full") or "data/sos_assets_english_full"))
+SOS_LIBRARY_LOCK = threading.Lock()
+SOS_LIBRARY_CACHE: dict[str, Any] | None = None
+SOS_LIBRARY_CACHE_TS = 0.0
+SOS_LIBRARY_CACHE_TTL_SECONDS = 12.0
 PRON_FOCUS_CACHE_LOCK = threading.Lock()
 PRON_FOCUS_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
 PRON_FOCUS_CACHE_TTL_SECONDS = 45.0
+COS_SIGN_CLIENT_LOCK = threading.Lock()
+COS_SIGN_CLIENT: Any = None
+COS_SIGN_CLIENT_KEY = ""
 
 
 def _read_float_env(name: str, default: float) -> float:
@@ -231,6 +246,29 @@ def _read_float_env(name: str, default: float) -> float:
     except Exception:
         logger.warning("Invalid %s=%r; fallback to %s", name, raw, default)
         return float(default)
+
+
+def _read_int_env(name: str, default: int) -> int:
+    raw = str(os.getenv(name, "") or "").strip()
+    if not raw:
+        return int(default)
+    try:
+        return int(raw)
+    except Exception:
+        logger.warning("Invalid %s=%r; fallback to %s", name, raw, default)
+        return int(default)
+
+
+def _read_bool_env(name: str, default: bool) -> bool:
+    raw = str(os.getenv(name, "") or "").strip().lower()
+    if not raw:
+        return bool(default)
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    logger.warning("Invalid %s=%r; fallback to %s", name, raw, default)
+    return bool(default)
 
 
 def _resolve_report_export_dir() -> Path:
@@ -276,7 +314,6 @@ def _save_report_export_file(filename: str, image_base64: str) -> Path:
     return output_path.resolve()
 
 
-
 WORK_TMP_RETENTION_HOURS = max(0.0, _read_float_env("WORK_TMP_RETENTION_HOURS", 24.0))
 WORK_TMP_CLEANUP_INTERVAL_SECONDS = max(0.0, _read_float_env("WORK_TMP_CLEANUP_INTERVAL_SECONDS", 1800.0))
 UPLOAD_MAX_MB = max(1.0, _read_float_env("UPLOAD_MAX_MB", 30.0))
@@ -299,6 +336,17 @@ ALLOWED_AUDIO_EXTENSIONS = {
     ".wma",
     ".mp4",
 }
+COS_SIGN_ENABLED = _read_bool_env("COS_SIGN_ENABLED", True)
+COS_SIGN_EXPIRE_SECONDS = max(60, _read_int_env("COS_SIGN_EXPIRE_SECONDS", 7 * 24 * 3600))
+COS_SIGN_REGION = str(os.getenv("COS_SIGN_REGION", os.getenv("COS_REGION", "ap-beijing")) or "ap-beijing").strip()
+COS_SIGN_BUCKET = str(os.getenv("COS_SIGN_BUCKET", os.getenv("COS_BUCKET", "")) or "").strip()
+COS_SIGN_KEY_PREFIX = str(os.getenv("COS_SIGN_KEY_PREFIX", "sos/phonemes") or "sos/phonemes").strip().strip("/")
+COS_SIGN_SECRET_ID = str(
+    os.getenv("COS_SIGN_SECRET_ID", os.getenv("COS_SECRET_ID", os.getenv("TENCENT_SECRET_ID", ""))) or ""
+).strip()
+COS_SIGN_SECRET_KEY = str(
+    os.getenv("COS_SIGN_SECRET_KEY", os.getenv("COS_SECRET_KEY", os.getenv("TENCENT_SECRET_KEY", ""))) or ""
+).strip()
 
 
 def _normalize_po_token_key(value: str) -> str:
@@ -430,6 +478,7 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
                 tmp_path.unlink()
             except Exception:
                 pass
+
 
 def _as_non_negative_int(raw: Any, default: int = 0) -> int:
     try:
@@ -578,7 +627,6 @@ def _delete_teacher_phrase_from_bank(phrase_id: str) -> Dict[str, Any]:
         bank["updated_at"] = now_ts
         _write_json_atomic(TEACHER_PHRASE_BANK_PATH, bank)
         return deleted
-
 
 def save_jobs():
     """Persist jobs to disk"""
@@ -1304,6 +1352,7 @@ def restart_backend():
     timer.start()
     return {"status": "restarting", "message": "Backend restart initiated"}
 
+
 @app.post("/api/analytics/pg-sync", dependencies=[Depends(require_admin_token_if_configured)])
 async def trigger_analytics_pg_sync(payload: AnalyticsPgSyncRequest):
     """
@@ -1801,15 +1850,14 @@ def _schedule_feedback_optimization(submission_id: str, json_path: Path) -> bool
     return True
 
 
-
 @app.get("/api/reports/{submission_id}/data")
 async def get_report_data(submission_id: str):
     """
-    鑾峰彇鎶ュ憡鐨勫畬鏁?JSON 鏁版嵁锛岀敤浜庢姤鍛婄敓鎴愬櫒
+    获取报告的完整 JSON 数据，用于报告生成器
     """
     _validate_submission_id(submission_id)
     
-    # 鏌ユ壘 JSON 鏂囦欢
+    # 查找 JSON 文件
     json_path = _find_report_json_path(submission_id)
     
     if not json_path or not json_path.exists():
@@ -1931,7 +1979,6 @@ async def get_report_data(submission_id: str):
         raise HTTPException(status_code=500, detail=f"Failed to read report: {e}")
 
 
-
 @app.post("/api/reports/{submission_id}/freeze-feedback")
 async def freeze_report_feedback(submission_id: str):
     _validate_submission_id(submission_id)
@@ -2021,6 +2068,208 @@ def save_report_export_batch(payload: ReportExportBatchSaveRequest):
         "files": saved_files,
     }
 
+
+@app.get("/api/reports/{submission_id}/phoneme-videos")
+async def get_report_phoneme_videos(submission_id: str, top_n: int = 3, per_phoneme: int = 2):
+    """
+    根据报告中的 weak_phonemes 自动返回针对性发音视频链接。
+    - 优先返回 COS 签名链接（若配置了 COS 签名参数）
+    - 同时保留本地 /api/sos/assets 链接作为回退
+    """
+    _validate_submission_id(submission_id)
+    json_path = _find_report_json_path(submission_id)
+    if not json_path or not json_path.exists():
+        raise HTTPException(status_code=404, detail="Report data not found")
+
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read report JSON: {exc}") from exc
+
+    analysis_obj = data.get("analysis") if isinstance(data.get("analysis"), dict) else {}
+    raw_weak = (analysis_obj.get("weak_phonemes") or [])
+    raw_focus_words = (analysis_obj.get("weak_words") or [])
+    focus_words: list[str] = []
+    seen_focus: set[str] = set()
+    for item in raw_focus_words if isinstance(raw_focus_words, list) else []:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        key = text.lower()
+        if key in seen_focus:
+            continue
+        seen_focus.add(key)
+        focus_words.append(text)
+        if len(focus_words) >= 12:
+            break
+
+    weak_phonemes: list[str] = []
+    seen_tokens: set[str] = set()
+    clipped_top_n = max(1, min(int(top_n or 3), 12))
+    for item in raw_weak if isinstance(raw_weak, list) else []:
+        token = str(item or "").strip()
+        if not token:
+            continue
+        key = token.lower()
+        if key in seen_tokens:
+            continue
+        seen_tokens.add(key)
+        weak_phonemes.append(token)
+        if len(weak_phonemes) >= clipped_top_n:
+            break
+
+    grouped_focus_word_phonemes = _extract_grouped_focus_word_phonemes(
+        data,
+        top_n=clipped_top_n,
+        per_word=3,
+    )
+    focus_word_phonemes = [
+        _normalize_report_phoneme_token(token)
+        for item in grouped_focus_word_phonemes
+        for token in (item.get("phonemes") or [])
+        if _normalize_report_phoneme_token(token)
+    ]
+    recommended_phonemes = _prioritize_recommendation_phonemes(
+        focus_word_phonemes=focus_word_phonemes,
+        weak_phonemes=weak_phonemes,
+        top_n=clipped_top_n,
+    )
+
+    if not recommended_phonemes:
+        return {
+            "submission_id": submission_id,
+            "available": False,
+            "detail": "No focus-word or weak phonemes in report",
+            "focus_words": focus_words,
+            "grouped_focus_word_phonemes": [],
+            "focus_word_phonemes": [],
+            "weak_phonemes": [],
+            "recommended_phonemes": [],
+            "items": [],
+        }
+
+    with SOS_LIBRARY_LOCK:
+        index = _sos_load_index()
+    if not bool(index.get("available")):
+        return {
+            "submission_id": submission_id,
+            "available": False,
+            "detail": str(index.get("detail") or "SoS library unavailable"),
+            "focus_words": focus_words,
+            "grouped_focus_word_phonemes": grouped_focus_word_phonemes,
+            "focus_word_phonemes": focus_word_phonemes,
+            "weak_phonemes": weak_phonemes,
+            "recommended_phonemes": recommended_phonemes,
+            "items": [],
+        }
+
+    clipped_per = max(1, min(int(per_phoneme or 2), 4))
+    items: list[dict[str, Any]] = []
+    for phoneme in recommended_phonemes:
+        matches = _sos_search_matches(index, phoneme, max(3, clipped_per))
+        if not matches:
+            items.append(
+                {
+                    "phoneme": phoneme,
+                    "matched": False,
+                    "matches": [],
+                }
+            )
+            continue
+
+        best = matches[0]
+        videos = _pick_sos_video_rows(best, clipped_per)
+        items.append(
+            {
+                "phoneme": phoneme,
+                "matched": True,
+                "folder": str(best.get("folder") or ""),
+                "display": str(best.get("display") or ""),
+                "matched_by": str(best.get("matched_by") or ""),
+                "matches": videos,
+            }
+        )
+
+    return {
+        "submission_id": submission_id,
+        "available": True,
+        "cos_signed_enabled": bool(_get_cos_sign_client() is not None),
+        "focus_words": focus_words,
+        "grouped_focus_word_phonemes": grouped_focus_word_phonemes,
+        "focus_word_phonemes": focus_word_phonemes,
+        "weak_phonemes": weak_phonemes,
+        "recommended_phonemes": recommended_phonemes,
+        "items": items,
+    }
+
+
+@app.get("/api/reports/{submission_id}/phoneme-video-message")
+async def get_report_phoneme_video_message(submission_id: str, top_n: int = 3, per_phoneme: int = 2, max_links: int = 3):
+    """
+    生成可直接发送给家长的文本消息（含针对性发音视频链接）。
+    """
+    payload = await get_report_phoneme_videos(submission_id=submission_id, top_n=top_n, per_phoneme=per_phoneme)
+    items = payload.get("items") or []
+    grouped_focus_word_phonemes = payload.get("grouped_focus_word_phonemes") or []
+    if not isinstance(grouped_focus_word_phonemes, list):
+        grouped_focus_word_phonemes = []
+    grouped_links = _pick_grouped_parent_push_links(
+        items=items if isinstance(items, list) else [],
+        grouped_focus_word_phonemes=grouped_focus_word_phonemes,
+        max_links=max_links,
+        per_word=1,
+    )
+    links = grouped_links or _pick_parent_push_links(items if isinstance(items, list) else [], max_links=max_links)
+    focus_words = payload.get("focus_words") or []
+    if not isinstance(focus_words, list):
+        focus_words = []
+
+    json_path = _find_report_json_path(submission_id)
+    student_name = ""
+    if json_path and json_path.exists():
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                student_name = str(data.get("student_name") or data.get("student") or "").strip()
+        except Exception:
+            student_name = ""
+
+    weak_phonemes = payload.get("weak_phonemes") or []
+    if not isinstance(weak_phonemes, list):
+        weak_phonemes = []
+    focus_word_phonemes = payload.get("focus_word_phonemes") or []
+    if not isinstance(focus_word_phonemes, list):
+        focus_word_phonemes = []
+    recommended_phonemes = payload.get("recommended_phonemes") or []
+    if not isinstance(recommended_phonemes, list):
+        recommended_phonemes = []
+
+    message_text = _build_parent_push_message(
+        student_name=student_name,
+        focus_words=[str(x or "").strip() for x in focus_words if str(x or "").strip()],
+        weak_phonemes=[str(x or "") for x in weak_phonemes],
+        recommended_phonemes=[str(x or "") for x in recommended_phonemes],
+        grouped_focus_word_phonemes=grouped_focus_word_phonemes,
+        links=links,
+        grouped_links=grouped_links,
+    )
+
+    return {
+        "submission_id": submission_id,
+        "student_name": student_name,
+        "focus_words": focus_words,
+        "grouped_focus_word_phonemes": grouped_focus_word_phonemes,
+        "focus_word_phonemes": focus_word_phonemes,
+        "weak_phonemes": weak_phonemes,
+        "recommended_phonemes": recommended_phonemes,
+        "link_count": len(links),
+        "links": links,
+        "grouped_links": grouped_links,
+        "message_text": message_text,
+        "source": payload,
+    }
 
 
 @app.post("/api/reports/{submission_id}/feedback-override")
@@ -2201,7 +2450,6 @@ def delete_teacher_phrase(phrase_id: str):
         raise HTTPException(status_code=500, detail="Failed to delete teacher phrase")
 
 
-
 _WORD_TOKEN_PATTERN = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 
 
@@ -2210,6 +2458,117 @@ def _normalize_word_tokens(raw: Any) -> list[str]:
     if not text:
         return []
     return [token for token in _WORD_TOKEN_PATTERN.findall(text) if len(token) >= 2]
+
+
+def _normalize_report_phoneme_token(raw: Any) -> str:
+    token = str(raw or "").strip()
+    if not token:
+        return ""
+    return token.rstrip("012").upper()
+
+
+def _extract_grouped_focus_word_phonemes(
+    payload: dict[str, Any],
+    *,
+    top_n: int = 3,
+    per_word: int = 3,
+) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return []
+
+    analysis_obj = payload.get("analysis") if isinstance(payload.get("analysis"), dict) else {}
+    alignment_obj = payload.get("alignment") if isinstance(payload.get("alignment"), dict) else {}
+    raw_focus_words = analysis_obj.get("weak_words") or []
+    phoneme_rows = alignment_obj.get("phonemes") or []
+    if not isinstance(raw_focus_words, list) or not isinstance(phoneme_rows, list):
+        return []
+
+    ok_threshold = float(config.get("analysis.phoneme_thresholds.ok", 85) or 85)
+    total_limit = max(1, min(int(top_n or 3), 12))
+    per_word_limit = max(1, min(int(per_word or 3), 6))
+    grouped: list[dict[str, Any]] = []
+    total_count = 0
+
+    for raw_word in raw_focus_words:
+        word = str(raw_word or "").strip()
+        if not word:
+            continue
+        focus_tokens = set(_normalize_word_tokens(word))
+        if not focus_tokens:
+            continue
+
+        matched_rows: list[str] = []
+        seen_phonemes: set[str] = set()
+        for row in phoneme_rows:
+            if not isinstance(row, dict):
+                continue
+            in_word_tokens = set(_normalize_word_tokens(row.get("in_word")))
+            if not in_word_tokens or not (focus_tokens & in_word_tokens):
+                continue
+
+            tag = str(row.get("tag") or "").strip().lower()
+            try:
+                score = float(row.get("score") or 0.0)
+            except Exception:
+                score = 0.0
+            if tag == "ok" and score >= ok_threshold:
+                continue
+
+            token = _normalize_report_phoneme_token(row.get("phoneme"))
+            if not token or token in seen_phonemes:
+                continue
+            seen_phonemes.add(token)
+            matched_rows.append(token)
+
+        phonemes = matched_rows[:per_word_limit]
+        if not phonemes:
+            continue
+
+        remaining = total_limit - total_count
+        if remaining <= 0:
+            break
+        clipped = phonemes[:remaining]
+        grouped.append({"word": word, "phonemes": clipped})
+        total_count += len(clipped)
+        if total_count >= total_limit:
+            break
+
+    return grouped
+
+
+def _extract_focus_word_phonemes(payload: dict[str, Any], *, top_n: int = 3) -> list[str]:
+    out: list[str] = []
+    for item in _extract_grouped_focus_word_phonemes(payload, top_n=top_n, per_word=3):
+        phonemes = item.get("phonemes") or []
+        if not isinstance(phonemes, list):
+            continue
+        for token in phonemes:
+            normalized = _normalize_report_phoneme_token(token)
+            if not normalized or normalized in out:
+                continue
+            out.append(normalized)
+    return out
+
+
+def _prioritize_recommendation_phonemes(
+    *,
+    focus_word_phonemes: list[str],
+    weak_phonemes: list[str],
+    top_n: int = 3,
+) -> list[str]:
+    limit = max(1, min(int(top_n or 3), 12))
+    out: list[str] = []
+    seen: set[str] = set()
+    for group in (focus_word_phonemes, weak_phonemes):
+        for raw in group if isinstance(group, list) else []:
+            token = _normalize_report_phoneme_token(raw)
+            if not token or token in seen:
+                continue
+            seen.add(token)
+            out.append(token)
+            if len(out) >= limit:
+                return out
+    return out
 
 
 def _extract_report_student_name(payload: dict[str, Any], report_path: Path) -> str:
@@ -2784,6 +3143,7 @@ async def prepare_script_reference(payload: ScriptReferenceRequest):
 
     try:
         from src.pipeline.script_reference import (
+            build_local_script_reference,
             ensure_script_reference_async,
             load_script_reference,
             render_preheat_text,
@@ -2801,9 +3161,10 @@ async def prepare_script_reference(payload: ScriptReferenceRequest):
             and isinstance((cached or {}).get("pace_norm"), dict)
         )
         ensure_script_reference_async(text)
-        ready_data = cached if cached_is_modern else None
+        fallback_data = build_local_script_reference(text, script_hash=script_hash)
+        ready_data = cached if cached_is_modern else fallback_data
 
-        if payload.wait and not ready_data:
+        if payload.wait and cached_is_modern and not ready_data:
             timeout_sec = max(0.0, min(60.0, float(payload.timeout_sec or 0.0)))
             if timeout_sec > 0:
                 ready_data = wait_for_script_reference(text, timeout_sec=timeout_sec)
@@ -2820,6 +3181,7 @@ async def prepare_script_reference(payload: ScriptReferenceRequest):
             "pause_rule_count": len((ready_data or {}).get("pause_rules", []) or []),
             "pace_norm_ready": bool((ready_data or {}).get("pace_norm")),
             "preheat_text": render_preheat_text(text, ready_data) if ready_data else "",
+            "enhancing": not cached_is_modern,
         }
     except Exception as e:
         logger.error(f"Failed to prebuild script reference: {e}")
@@ -2927,6 +3289,612 @@ def _build_youtube_embed_url(video_id: str, start_seconds: float | int | None = 
     return base
 
 
+def _normalize_clip_query(raw_word: str) -> str:
+    text = str(raw_word or "").strip()
+    text = re.sub(r"[^a-zA-Z0-9' -]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:120]
+
+
+def _extract_sos_rel_from_asset_url(asset_url: str) -> str:
+    token = str(asset_url or "").strip()
+    marker = "/api/sos/assets/"
+    idx = token.find(marker)
+    if idx < 0:
+        return ""
+    return _sos_safe_relative_path(token[idx + len(marker) :])
+
+
+def _rel_to_cos_object_key(rel_path: str) -> str:
+    rel = _sos_safe_relative_path(rel_path)
+    if not rel:
+        return ""
+    if rel.startswith("phonemes/"):
+        rel = rel[len("phonemes/") :]
+    prefix = COS_SIGN_KEY_PREFIX.strip("/")
+    if prefix:
+        return f"{prefix}/{rel}"
+    return rel
+
+
+def _get_cos_sign_client() -> Any:
+    global COS_SIGN_CLIENT, COS_SIGN_CLIENT_KEY
+    if not COS_SIGN_ENABLED:
+        return None
+    if not COS_SIGN_BUCKET or not COS_SIGN_REGION or not COS_SIGN_SECRET_ID or not COS_SIGN_SECRET_KEY:
+        return None
+    if CosConfig is None or CosS3Client is None:
+        return None
+
+    cache_key = "|".join([COS_SIGN_REGION, COS_SIGN_BUCKET, COS_SIGN_SECRET_ID, COS_SIGN_SECRET_KEY])
+    with COS_SIGN_CLIENT_LOCK:
+        if COS_SIGN_CLIENT is not None and COS_SIGN_CLIENT_KEY == cache_key:
+            return COS_SIGN_CLIENT
+        try:
+            cfg = CosConfig(
+                Region=COS_SIGN_REGION,
+                SecretId=COS_SIGN_SECRET_ID,
+                SecretKey=COS_SIGN_SECRET_KEY,
+                Scheme="https",
+            )
+            COS_SIGN_CLIENT = CosS3Client(cfg)
+            COS_SIGN_CLIENT_KEY = cache_key
+            return COS_SIGN_CLIENT
+        except Exception as exc:
+            logger.warning("COS sign client init failed: %s", exc)
+            COS_SIGN_CLIENT = None
+            COS_SIGN_CLIENT_KEY = ""
+            return None
+
+
+def _build_signed_cos_url_from_rel(rel_path: str, expire_seconds: Optional[int] = None) -> str:
+    client = _get_cos_sign_client()
+    if client is None:
+        return ""
+    key = _rel_to_cos_object_key(rel_path)
+    if not key:
+        return ""
+    ttl = max(60, int(expire_seconds or COS_SIGN_EXPIRE_SECONDS))
+    try:
+        return str(
+            client.get_presigned_download_url(
+                Bucket=COS_SIGN_BUCKET,
+                Key=key,
+                Expired=ttl,
+                SignHost=True,
+            )
+            or ""
+        ).strip()
+    except Exception as exc:
+        logger.warning("COS signed URL generation failed for %s: %s", key, exc)
+        return ""
+
+
+SOS_PHONEME_FOLDER_MAP: dict[str, list[str]] = {
+    "p": ["p-sound"],
+    "b": ["b-sound"],
+    "t": ["t-sound"],
+    "d": ["d-sound"],
+    "k": ["k-sound"],
+    "g": ["g-sound"],
+    "f": ["f-sound"],
+    "v": ["v-sound"],
+    "s": ["s-sound"],
+    "z": ["z-sound"],
+    "h": ["h-sound"],
+    "m": ["m-sound"],
+    "n": ["n-sound"],
+    "ng": ["ng-sound"],
+    "l": ["l-sound"],
+    "r": ["r-sound"],
+    "th": ["theta-sound"],
+    "dh": ["eth-sound"],
+    "sh": ["sch-sound"],
+    "zh": ["zh-sound"],
+    "ch": ["ch-sound"],
+    "j": ["y-sound"],
+    "jh": ["dzh-sound"],
+    "w": ["w-sound"],
+    "y": ["y-sound"],
+    "theta": ["theta-sound"],
+    "eth": ["eth-sound"],
+    "dzh": ["dzh-sound"],
+    "dj": ["dzh-sound"],
+    "ae": ["ae-sound"],
+    "a": ["short-a-sound", "long-a-sound"],
+    "e": ["short-e-sound", "long-e-sound"],
+    "i": ["short-i-sound", "long-e-sound", "i-sound"],
+    "o": ["short-o-sound", "long-o-sound"],
+    "u": ["short-u-sound", "long-u-sound", "long-ue-sound"],
+    "schwa": ["schwa-sound"],
+    "er": ["er-sound"],
+    "ai": ["ai-sound"],
+    "au": ["au-sound"],
+    "oi": ["oi-sound"],
+    "glottal": ["glottal-stop"],
+}
+
+
+def _normalize_sos_phoneme_token(raw: str) -> str:
+    token = str(raw or "").strip().lower()
+    token = token.replace("/", "").replace(" ", "")
+    substitutions = {
+        "tʃ": "ch",
+        "dʒ": "jh",
+        "θ": "th",
+        "ð": "dh",
+        "ʃ": "sh",
+        "ʒ": "zh",
+        "ŋ": "ng",
+        "æ": "ae",
+        "ə": "schwa",
+        "ɚ": "er",
+        "ɝ": "er",
+        "ɑ": "a",
+        "ɒ": "o",
+        "ɔ": "o",
+        "ʌ": "u",
+        "ʊ": "u",
+        "ɪ": "i",
+        "ː": "",
+    }
+    for src, dst in substitutions.items():
+        token = token.replace(src, dst)
+    token = re.sub(r"[^a-z0-9-]+", "", token)
+    return token
+
+
+def _sos_safe_relative_path(raw: str) -> str:
+    token = unquote(str(raw or "")).strip().replace("\\", "/")
+    token = token.lstrip("/")
+    if not token or ".." in token.split("/"):
+        return ""
+    return token
+
+
+def _sos_load_index(force: bool = False) -> dict[str, Any]:
+    global SOS_LIBRARY_CACHE, SOS_LIBRARY_CACHE_TS
+    now = time.time()
+    if not force and SOS_LIBRARY_CACHE and (now - SOS_LIBRARY_CACHE_TS) < SOS_LIBRARY_CACHE_TTL_SECONDS:
+        return SOS_LIBRARY_CACHE
+
+    root = SOS_LIBRARY_ROOT
+    manifest = root / "manifest.csv"
+    if not root.exists() or not manifest.exists():
+        payload = {
+            "available": False,
+            "detail": f"SoS library not found at {root}",
+            "root": str(root),
+            "folder_count": 0,
+            "file_count": 0,
+            "folders": [],
+        }
+        SOS_LIBRARY_CACHE = payload
+        SOS_LIBRARY_CACHE_TS = now
+        return payload
+
+    folder_rows: dict[str, dict[str, Any]] = {}
+    file_count = 0
+    with manifest.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            status = str(row.get("status") or "").strip().lower()
+            if not status.startswith("ok"):
+                continue
+            folder = str(row.get("folder") or "").strip()
+            kind = str(row.get("kind") or "").strip()
+            rel = _sos_safe_relative_path(str(row.get("saved_path") or ""))
+            if not folder or not kind or not rel:
+                continue
+            fp = root / rel
+            if not fp.exists() or not fp.is_file():
+                continue
+            row_obj = folder_rows.setdefault(
+                folder,
+                {
+                    "folder": folder,
+                    "label": folder.replace("-sound", "").replace("-", " "),
+                    "kinds": {},
+                },
+            )
+            row_obj["kinds"][kind] = {
+                "rel_path": rel,
+                "url": f"/api/sos/assets/{quote(rel, safe='/')}",
+            }
+            file_count += 1
+
+    folders = sorted(folder_rows.values(), key=lambda item: str(item.get("folder") or ""))
+    payload = {
+        "available": len(folders) > 0,
+        "root": str(root),
+        "folder_count": len(folders),
+        "file_count": file_count,
+        "folders": folders,
+    }
+    SOS_LIBRARY_CACHE = payload
+    SOS_LIBRARY_CACHE_TS = now
+    return payload
+
+
+def _sos_pick_preview_urls(kinds: dict[str, Any]) -> tuple[str, str, list[str]]:
+    animation_url = str(((kinds.get("animation") or {}).get("url")) or "")
+    sound_url = str(((kinds.get("sound") or {}).get("url")) or "")
+    samples: list[str] = []
+    for key in ("word1", "word2", "word3", "word4", "word"):
+        url = str(((kinds.get(key) or {}).get("url")) or "")
+        if url and url not in samples:
+            samples.append(url)
+    return animation_url, sound_url, samples
+
+
+def _sos_search_matches(index: dict[str, Any], raw_token: str, limit: int) -> list[dict[str, Any]]:
+    folders = list(index.get("folders") or [])
+    token = _normalize_sos_phoneme_token(raw_token)
+    if not token:
+        out = []
+        for row in folders[: max(1, min(limit, 12))]:
+            kinds = dict(row.get("kinds") or {})
+            animation_url, sound_url, samples = _sos_pick_preview_urls(kinds)
+            out.append(
+                {
+                    "folder": row.get("folder"),
+                    "display": row.get("label") or row.get("folder"),
+                    "matched_by": "default",
+                    "animation_url": animation_url,
+                    "sound_url": sound_url,
+                    "sample_urls": samples,
+                }
+            )
+        return out
+
+    alias_targets = SOS_PHONEME_FOLDER_MAP.get(token, [])
+    alias_set = set(alias_targets)
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for row in folders:
+        folder = str(row.get("folder") or "")
+        if not folder:
+            continue
+        base = folder.replace("-sound", "")
+        compact = re.sub(r"[^a-z0-9]+", "", folder.lower())
+        base_compact = re.sub(r"[^a-z0-9]+", "", base.lower())
+
+        score = -1
+        matched_by = ""
+        if folder in alias_set:
+            score = 100
+            matched_by = "alias"
+        elif token == base_compact:
+            score = 90
+            matched_by = "exact"
+        elif token in base_compact:
+            score = 80
+            matched_by = "contains"
+        elif token in compact:
+            score = 72
+            matched_by = "folder"
+        elif any(part.startswith(token) for part in folder.lower().split("-")):
+            score = 64
+            matched_by = "prefix"
+        elif token and len(token) >= 2 and any(token in part for part in folder.lower().split("-")):
+            score = 58
+            matched_by = "partial"
+        if score < 0:
+            continue
+
+        kinds = dict(row.get("kinds") or {})
+        animation_url, sound_url, samples = _sos_pick_preview_urls(kinds)
+        scored.append(
+            (
+                score,
+                {
+                    "folder": folder,
+                    "display": row.get("label") or folder,
+                    "matched_by": matched_by,
+                    "animation_url": animation_url,
+                    "sound_url": sound_url,
+                    "sample_urls": samples,
+                },
+            )
+        )
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored[: max(1, min(limit, 24))]]
+
+
+def _pick_sos_video_rows(match: dict[str, Any], per_phoneme: int) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+    candidates: list[tuple[str, str]] = []
+    animation_url = str(match.get("animation_url") or "").strip()
+    sound_url = str(match.get("sound_url") or "").strip()
+    if animation_url:
+        candidates.append(("animation", animation_url))
+    if sound_url:
+        candidates.append(("sound", sound_url))
+    for url in list(match.get("sample_urls") or []):
+        token = str(url or "").strip()
+        if token:
+            candidates.append(("word", token))
+
+    for kind, local_url in candidates:
+        rel = _extract_sos_rel_from_asset_url(local_url)
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        signed_url = _build_signed_cos_url_from_rel(rel)
+        rows.append(
+            {
+                "kind": kind,
+                "local_url": local_url,
+                "asset_rel_path": rel,
+                "signed_url": signed_url,
+            }
+        )
+        if len(rows) >= max(1, per_phoneme):
+            break
+    return rows
+
+
+def _pick_parent_push_links(items: list[dict[str, Any]], max_links: int) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    limit = max(1, min(int(max_links or 3), 8))
+    for row in items:
+        phoneme = str(row.get("phoneme") or "").strip() or "Key Sound"
+        matches = row.get("matches") or []
+        if not isinstance(matches, list):
+            continue
+        for match in matches:
+            if not isinstance(match, dict):
+                continue
+            url = str(match.get("signed_url") or match.get("local_url") or "").strip()
+            if not url:
+                continue
+            kind = str(match.get("kind") or "video").strip()
+            out.append(
+                {
+                    "phoneme": phoneme,
+                    "kind": kind,
+                    "url": url,
+                }
+            )
+            break
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _pick_grouped_parent_push_links(
+    *,
+    items: list[dict[str, Any]],
+    grouped_focus_word_phonemes: list[dict[str, Any]],
+    max_links: int,
+    per_word: int = 1,
+) -> list[dict[str, str]]:
+    if not isinstance(items, list) or not isinstance(grouped_focus_word_phonemes, list):
+        return []
+
+    item_lookup: dict[str, list[dict[str, Any]]] = {}
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        phoneme = _normalize_report_phoneme_token(row.get("phoneme"))
+        matches = row.get("matches") or []
+        if not phoneme or not isinstance(matches, list):
+            continue
+        item_lookup[phoneme] = [match for match in matches if isinstance(match, dict)]
+
+    total_limit = max(1, min(int(max_links or 3), 8))
+    per_word_limit = max(1, min(int(per_word or 1), 4))
+    out: list[dict[str, str]] = []
+
+    for group in grouped_focus_word_phonemes:
+        if len(out) >= total_limit or not isinstance(group, dict):
+            break
+        word = str(group.get("word") or "").strip()
+        phonemes = group.get("phonemes") or []
+        if not word or not isinstance(phonemes, list):
+            continue
+
+        added_for_word = 0
+        for raw_phoneme in phonemes:
+            if len(out) >= total_limit or added_for_word >= per_word_limit:
+                break
+            phoneme = _normalize_report_phoneme_token(raw_phoneme)
+            if not phoneme:
+                continue
+            matches = item_lookup.get(phoneme) or []
+            for match in matches:
+                url = str(match.get("signed_url") or match.get("local_url") or "").strip()
+                if not url:
+                    continue
+                kind = str(match.get("kind") or "video").strip()
+                out.append(
+                    {
+                        "word": word,
+                        "phoneme": phoneme,
+                        "kind": kind,
+                        "url": url,
+                    }
+                )
+                added_for_word += 1
+                break
+
+    return out
+
+
+def _build_parent_push_message(
+    *,
+    student_name: str,
+    focus_words: list[str],
+    weak_phonemes: list[str],
+    recommended_phonemes: Optional[list[str]] = None,
+    links: list[dict[str, str]],
+) -> str:
+    _ = student_name
+
+    focus_word_text = "、".join(str(x or "").strip() for x in focus_words if str(x or "").strip()) or "（本次无明显重点词）"
+    phoneme_source = recommended_phonemes if isinstance(recommended_phonemes, list) and recommended_phonemes else weak_phonemes
+    phoneme_text = "、".join(
+        f"/{str(x or '').strip()}/" for x in phoneme_source if str(x or '').strip()
+    ) or "（本次无明显弱读音素）"
+
+    video_parts: list[str] = []
+    for link in links:
+        phoneme = str(link.get("phoneme") or "Key Sound").strip()
+        url = str(link.get("url") or "").strip()
+        if not url:
+            continue
+        video_parts.append(f"{phoneme}: {url}")
+    video_text = "；".join(video_parts) if video_parts else "（暂无可用视频链接）"
+
+    lines = [
+        "家长您好！以下是孩子本次口语练习中需要重点关注的内容：",
+        f"重点练习词：{focus_word_text}",
+        f"建议重点关注音素：{phoneme_text}",
+        f"对应发音示范视频：{video_text}",
+    ]
+    return "\n".join(lines)
+
+def _build_parent_push_message(
+    *,
+    student_name: str,
+    focus_words: list[str],
+    weak_phonemes: list[str],
+    recommended_phonemes: Optional[list[str]] = None,
+    grouped_focus_word_phonemes: Optional[list[dict[str, Any]]] = None,
+    links: list[dict[str, str]],
+    grouped_links: Optional[list[dict[str, str]]] = None,
+) -> str:
+    _ = student_name
+
+    focus_word_text = "、".join(str(x or "").strip() for x in focus_words if str(x or "").strip()) or "（本次无明显重点词）"
+    phoneme_source = recommended_phonemes if isinstance(recommended_phonemes, list) and recommended_phonemes else weak_phonemes
+    phoneme_text = "、".join(
+        f"/{str(x or '').strip()}/" for x in phoneme_source if str(x or '').strip()
+    ) or "（本次无明显弱读音素）"
+
+    grouped_lines: list[str] = []
+    for item in grouped_focus_word_phonemes if isinstance(grouped_focus_word_phonemes, list) else []:
+        if not isinstance(item, dict):
+            continue
+        word = str(item.get("word") or "").strip()
+        phonemes = item.get("phonemes") or []
+        if not word or not isinstance(phonemes, list):
+            continue
+        phoneme_text_for_word = " ".join(
+            f"/{_normalize_report_phoneme_token(token)}/"
+            for token in phonemes
+            if _normalize_report_phoneme_token(token)
+        )
+        if phoneme_text_for_word:
+            grouped_lines.append(f"{word}：{phoneme_text_for_word}")
+
+    video_parts: list[str] = []
+    if isinstance(grouped_links, list) and grouped_links:
+        for link in grouped_links:
+            if not isinstance(link, dict):
+                continue
+            word = str(link.get("word") or "").strip()
+            phoneme = _normalize_report_phoneme_token(link.get("phoneme"))
+            url = str(link.get("url") or "").strip()
+            if not word or not phoneme or not url:
+                continue
+            video_parts.append(f"{word} /{phoneme}/：{url}")
+    else:
+        for link in links:
+            phoneme = str(link.get("phoneme") or "Key Sound").strip()
+            url = str(link.get("url") or "").strip()
+            if not url:
+                continue
+            video_parts.append(f"{phoneme}: {url}")
+    video_text = "；".join(video_parts) if video_parts else "（暂无可用视频链接）"
+
+    lines = ["家长您好！以下是孩子本次口语练习中需要重点关注的内容："]
+    if grouped_lines:
+        lines.append("重点练习词与对应音素：")
+        lines.extend(grouped_lines)
+    else:
+        lines.append(f"重点练习词：{focus_word_text}")
+        lines.append(f"建议重点关注音素：{phoneme_text}")
+    lines.append(f"对应发音示范视频：{video_text}")
+    return "\n".join(lines)
+
+def _resolve_precise_keyword_starts(
+    *,
+    word: str,
+    source_rows: list[Any],
+    max_items: int,
+) -> tuple[dict[str, tuple[float, str]], str]:
+    try:
+        from src.tools.word_clip_compiler import (  # type: ignore
+            _asr_keyword_window_starts,
+            _download_video_and_vtt,
+            _find_match_indexes,
+            _parse_vtt_file,
+        )
+    except Exception as exc:
+        return {}, f"precise locator unavailable: {str(exc)[:180]}"
+
+    resolved: dict[str, tuple[float, str]] = {}
+    warning = ""
+    if not source_rows or max_items <= 0:
+        return resolved, warning
+
+    max_scan = max(4, min(10, max_items + 2))
+    with tempfile.TemporaryDirectory(prefix="wordclip_precise_") as tmpdir:
+        target_dir = Path(tmpdir)
+        slot = 0
+        for row in source_rows:
+            if len(resolved) >= max_items:
+                break
+            if slot >= max_scan:
+                break
+            raw_url = str(getattr(row, "url", "") or "").strip()
+            if not raw_url:
+                continue
+            video_id = _extract_youtube_video_id(raw_url)
+            if not video_id or video_id in resolved:
+                continue
+
+            slot += 1
+            try:
+                bundle = _download_video_and_vtt(row, target_dir, slot)
+            except Exception as exc:
+                text = str(exc).strip()
+                if text:
+                    warning = (warning + f" | {text[:120]}").strip(" |")
+                continue
+            if not bundle:
+                continue
+
+            video_path, vtt_path = bundle
+            start_seconds: float | None = None
+            timing_source = ""
+            if vtt_path and vtt_path.exists():
+                try:
+                    cues = _parse_vtt_file(vtt_path)
+                    matches = _find_match_indexes(cues, word, max_count=1)
+                    if matches:
+                        cue = cues[matches[0]]
+                        start_seconds = max(0.0, float(cue.start))
+                        timing_source = "subtitle"
+                except Exception:
+                    start_seconds = None
+                    timing_source = ""
+            if start_seconds is None:
+                try:
+                    starts = _asr_keyword_window_starts(video_path, word, max_count=1)
+                except Exception:
+                    starts = []
+                if starts:
+                    start_seconds = max(0.0, float(starts[0]))
+                    timing_source = "asr"
+
+            if start_seconds is not None:
+                resolved[video_id] = (start_seconds, timing_source or "heuristic")
+    return resolved, warning
+
+
 def _parse_youglish_snapshot(markdown_text: str, *, max_nearby: int = 12) -> dict[str, Any]:
     text = str(markdown_text or "")
     count = 0
@@ -2996,7 +3964,7 @@ def _parse_youglish_snapshot(markdown_text: str, *, max_nearby: int = 12) -> dic
 
 @app.get("/api/word-clips/youglish-snapshot")
 async def get_youglish_snapshot(word: str, limit: int = 12):
-    token = re.sub(r"[^a-zA-Z'-]+", "", (word or "").strip())
+    token = _normalize_clip_query(word)
     if not token:
         raise HTTPException(status_code=400, detail="word is required")
 
@@ -3032,8 +4000,8 @@ async def get_youglish_snapshot(word: str, limit: int = 12):
 
 
 @app.get("/api/word-clips/online-sources")
-async def get_word_clip_online_sources(word: str, limit: int = 8, accent: str = "all"):
-    token = re.sub(r"[^a-zA-Z'-]+", "", (word or "").strip())
+async def get_word_clip_online_sources(word: str, limit: int = 8, accent: str = "all", precise: bool = False):
+    token = _normalize_clip_query(word)
     if not token:
         raise HTTPException(status_code=400, detail="word is required")
 
@@ -3077,6 +4045,16 @@ async def get_word_clip_online_sources(word: str, limit: int = 8, accent: str = 
             detail = f"Online source search failed: {exc}"
             raise HTTPException(status_code=502, detail=detail[:500]) from exc
 
+    precise_map: dict[str, tuple[float, str]] = {}
+    if precise:
+        precise_map, precise_warning = _resolve_precise_keyword_starts(
+            word=token,
+            source_rows=source_rows,
+            max_items=clipped_limit,
+        )
+        if precise_warning:
+            warning = (warning + f" | {precise_warning}").strip(" |")
+
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in source_rows:
@@ -3086,7 +4064,9 @@ async def get_word_clip_online_sources(word: str, limit: int = 8, accent: str = 
         vid = _extract_youtube_video_id(raw_url)
         if not vid:
             continue
-        start = float(getattr(row, "start_seconds", 0.0) or 0.0)
+        default_start = float(getattr(row, "start_seconds", 0.0) or 0.0)
+        precise_entry = precise_map.get(vid)
+        start = float(precise_entry[0]) if precise_entry else default_start
         bucket = int(round(start))
         dedupe_key = f"{vid}:{bucket}"
         if dedupe_key in seen:
@@ -3103,6 +4083,8 @@ async def get_word_clip_online_sources(word: str, limit: int = 8, accent: str = 
                 "embed_url": embed_url,
                 "start_seconds": bucket,
                 "source_type": str(getattr(row, "source_type", "") or source_name),
+                "timing_source": precise_entry[1] if precise_entry else ("youglish_hint" if default_start > 0 else "none"),
+                "has_precise_timing": bool(precise_entry),
             }
         )
         if len(items) >= clipped_limit:
@@ -3116,6 +4098,59 @@ async def get_word_clip_online_sources(word: str, limit: int = 8, accent: str = 
         "warning": warning,
         "items": items,
     }
+
+
+@app.get("/api/sos/status")
+async def get_sos_status():
+    with SOS_LIBRARY_LOCK:
+        payload = _sos_load_index()
+    return {
+        "available": bool(payload.get("available")),
+        "root": str(payload.get("root") or ""),
+        "folder_count": int(payload.get("folder_count") or 0),
+        "file_count": int(payload.get("file_count") or 0),
+        "detail": str(payload.get("detail") or ""),
+    }
+
+
+@app.get("/api/sos/search")
+async def search_sos_assets(phoneme: str = "", q: str = "", limit: int = 8):
+    query_token = str(phoneme or q or "").strip()
+    clipped_limit = max(1, min(int(limit or 8), 24))
+    with SOS_LIBRARY_LOCK:
+        payload = _sos_load_index()
+    if not bool(payload.get("available")):
+        return {
+            "available": False,
+            "query": query_token,
+            "count": 0,
+            "matches": [],
+            "detail": str(payload.get("detail") or "SoS library unavailable"),
+        }
+    matches = _sos_search_matches(payload, query_token, clipped_limit)
+    return {
+        "available": True,
+        "query": query_token,
+        "count": len(matches),
+        "matches": matches,
+    }
+
+
+@app.get("/api/sos/assets/{asset_path:path}")
+async def get_sos_asset(asset_path: str):
+    rel = _sos_safe_relative_path(asset_path)
+    if not rel:
+        raise HTTPException(status_code=400, detail="Invalid asset path")
+    root = SOS_LIBRARY_ROOT.resolve()
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid asset path") from exc
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    media_type = "video/mp4" if target.suffix.lower() == ".mp4" else None
+    return FileResponse(path=target, filename=target.name, media_type=media_type)
 
 
 @app.post("/api/word-clips/po-token/extract-har")
@@ -3830,7 +4865,44 @@ async def rescore_job(job_id: str):
                 break
     
     original_file_path = None
+    original_text = ""
     original_filename = "unknown.mp3"
+    upload_root = Path("data/uploads")
+    recovered_engine_used = ""
+
+    def _load_report_script_snapshot(submission_id: str) -> tuple[str, bool, str]:
+        if not submission_id:
+            return "", True, ""
+        try:
+            candidates = list(REPORTS_DIR.glob(f"**/{submission_id}/{submission_id}.json"))
+        except Exception:
+            candidates = []
+        for report_json in candidates:
+            try:
+                payload = json.loads(report_json.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            script = str(payload.get("script_text") or "").strip()
+            meta = payload.get("meta") if isinstance(payload, dict) else {}
+            is_auto = bool((meta or {}).get("is_auto_transcribed", True))
+            engine_used = str((meta or {}).get("engine_used") or "").strip().lower()
+            if script and not is_auto:
+                return script, is_auto, engine_used
+        # Fallback: if only auto-transcribed reports are available, don't force script.
+        return "", True, ""
+
+    def find_submission_audio(submission_id: str) -> Optional[Path]:
+        if not submission_id:
+            return None
+        if not upload_root.exists():
+            return None
+        for path in upload_root.glob(f"**/{submission_id}.*"):
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in ALLOWED_AUDIO_EXTENSIONS:
+                continue
+            return path
+        return None
     
     if target_job:
         # Known job, try to find its file in data/uploads/...
@@ -3841,22 +4913,44 @@ async def rescore_job(job_id: str):
         # We don't know date_str easily from Job unless we check timestamp or search.
         
         # Strategy: Search for the file in data/uploads
-        upload_root = Path("data/uploads")
-        for path in upload_root.glob(f"**/{target_job.submission_id}.*"):
-            original_file_path = path
+        original_file_path = find_submission_audio(target_job.submission_id)
+        if original_file_path is not None:
             original_filename = target_job.filename
-            break
-            
+            txt_path = original_file_path.with_suffix(".txt")
+            if txt_path.exists():
+                try:
+                    original_text = txt_path.read_text(encoding="utf-8")
+                except Exception:
+                    original_text = ""
+            if not original_text.strip():
+                recovered_text, _recovered_auto, recovered_engine = _load_report_script_snapshot(
+                    target_job.submission_id
+                )
+                if recovered_text:
+                    original_text = recovered_text
+                if recovered_engine:
+                    recovered_engine_used = recovered_engine
+             
     else:
         # Job might be gone (restarted server), but report exists?
         # If passed ID is a submission_id (from report list UI)
         submission_id = job_id
-        upload_root = Path("data/uploads")
-        # Find file
-        for path in upload_root.glob(f"**/{submission_id}.*"):
-            original_file_path = path
-            original_filename = f"{submission_id}.mp3" # Fallback
-            break
+        # Find audio file only
+        original_file_path = find_submission_audio(submission_id)
+        if original_file_path is not None:
+            original_filename = f"{submission_id}{original_file_path.suffix}"  # Fallback
+            txt_path = original_file_path.with_suffix(".txt")
+            if txt_path.exists():
+                try:
+                    original_text = txt_path.read_text(encoding="utf-8")
+                except Exception:
+                    original_text = ""
+            if not original_text.strip():
+                recovered_text, _recovered_auto, recovered_engine = _load_report_script_snapshot(submission_id)
+                if recovered_text:
+                    original_text = recovered_text
+                if recovered_engine:
+                    recovered_engine_used = recovered_engine
             
     if not original_file_path or not original_file_path.exists():
         raise HTTPException(status_code=404, detail="Original audio file not found. Cannot rescore.")
@@ -3912,6 +5006,9 @@ async def rescore_job(job_id: str):
     try:
         shutil.copy2(original_file_path, new_file_path)
         logger.info(f"Rescore: Copied {original_file_path} to {new_file_path}")
+        if original_text.strip():
+            new_txt_path = new_file_path.with_suffix(".txt")
+            new_txt_path.write_text(original_text, encoding="utf-8")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to copy file: {e}")
         
@@ -3958,14 +5055,24 @@ async def rescore_job(job_id: str):
     JOBS[new_job_id] = job
     save_jobs()
     
+    try:
+        target_mode = EngineMode(str(target_job.mode or "auto").lower()) if target_job else EngineMode.AUTO
+    except Exception:
+        target_mode = EngineMode.AUTO
+    if target_mode == EngineMode.AUTO and recovered_engine_used:
+        try:
+            target_mode = EngineMode(recovered_engine_used)
+        except Exception:
+            pass
+
     metadata = {
         "student_id": student_id,
         "task_id": task_id,
         "submission_id": new_submission_id,
-        "engine_mode": EngineMode.AUTO # Force auto or reuse? Reuse is hard if we don't store it. Auto is safe.
+        "engine_mode": target_mode
     }
     
-    await JOB_QUEUE.put((new_job_id, new_file_path, "", "auto", metadata))
+    await JOB_QUEUE.put((new_job_id, new_file_path, original_text, target_mode.value, metadata))
     logger.info(f"Rescore job {new_job_id} queued for {new_submission_id} (derived from {job_id})")
     
     return {
