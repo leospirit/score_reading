@@ -1,4 +1,5 @@
-﻿import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Printer, GripVertical, Check, X, Plus, Eye, Camera, Download } from 'lucide-react';
 import JSZip from 'jszip';
 import { API_HOST } from '../config/api';
@@ -471,6 +472,14 @@ function deriveIntonationFallback(words: ReportData['alignment']['words']): Into
 
 export default function ReportBuilder() {
     const REQUEST_TIMEOUT_MS = 15000;
+    const [searchParams] = useSearchParams();
+    const mode = searchParams.get('mode') === 'push' ? 'push' : 'export';
+    const reportCenterModeTitle = mode === 'push' ? '企业微信推送' : mode === 'export' ? '报告导出' : '报告中心';
+    const reportCenterModeDescription = mode === 'push'
+        ? '从首页进入企业微信推送时，先选中目标报告，再继续后续分享。'
+        : mode === 'export'
+            ? '从首页进入报告导出时，先选中报告，再执行导出或打印。'
+            : '请先选中目标报告，再执行导出或推送。';
     const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
     const [reportData, setReportData] = useState<ReportData | null>(null);
     const [reports, setReports] = useState<Array<{ id: string; student_name: string; score: number }>>([]);
@@ -946,6 +955,18 @@ export default function ReportBuilder() {
 
     return (
         <div className="min-h-screen bg-[#0a0a0a] pt-20">
+            <div className="max-w-7xl mx-auto px-4 pt-8">
+                <div className="rounded-3xl border border-cyan-400/20 bg-cyan-500/10 px-5 py-4 text-cyan-50">
+                    <div className="flex flex-col gap-2 md:flex-row md:items-end md:justify-between">
+                        <div>
+                            <div className="text-[11px] uppercase tracking-[0.28em] text-cyan-200/80">Report Center</div>
+                            <h1 className="mt-2 text-3xl font-black text-white">报告中心</h1>
+                            <p className="mt-2 max-w-3xl text-sm text-cyan-100/90">{reportCenterModeDescription}</p>
+                        </div>
+                        <div className="text-sm font-semibold text-cyan-100">当前模式：{reportCenterModeTitle}</div>
+                    </div>
+                </div>
+            </div>
             <div className="max-w-7xl mx-auto px-4 py-8 flex gap-6">
                 {/* 宸︿晶妯″潡閫夋嫨鍣?*/}
                 <div className="w-72 shrink-0 print:hidden">

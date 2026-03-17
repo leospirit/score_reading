@@ -23,8 +23,10 @@ function App() {
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/history" element={<HistoryPage />} />
+            <Route path="/report-center" element={<ReportBuilder />} />
             <Route path="/report-builder" element={<ReportBuilder />} />
             <Route path="/word-clips" element={<WordClipStudio />} />
+            <Route path="/tools/diagnostics" element={<DiagnosticsPage />} />
             <Route path="/diagnostics" element={<DiagnosticsPage />} />
           </Routes>
         </Suspense>
