@@ -40,6 +40,7 @@ RUN tr -d '\r' < requirements.txt | grep -Ev "^(torch|torchaudio|openai-whisper)
 # 复制源代码
 COPY server.py .
 COPY score_reading/ ./score_reading/
+COPY analytics_pg/ ./analytics_pg/
 
 # 创建数据目录
 RUN mkdir -p /app/data

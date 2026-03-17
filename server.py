@@ -172,6 +172,10 @@ class WordClipJobRequest(BaseModel):
     source: str = "youglish"
     include_cambridge: bool = True
 
+class AnalyticsPgSyncRequest(BaseModel):
+    dry_run: bool = False
+    limit: Optional[int] = None
+
 # --- Async Job System ---
 import asyncio
 from enum import Enum
@@ -1299,6 +1303,53 @@ def restart_backend():
     timer.daemon = True
     timer.start()
     return {"status": "restarting", "message": "Backend restart initiated"}
+
+@app.post("/api/analytics/pg-sync", dependencies=[Depends(require_admin_token_if_configured)])
+async def trigger_analytics_pg_sync(payload: AnalyticsPgSyncRequest):
+    """
+    Trigger sidecar PG analytics sync.
+    - Does not affect scoring/report generation pipeline.
+    - Reads report JSON from data/out and upserts analytics tables.
+    """
+    dry_run = bool(payload.dry_run)
+    limit = int(payload.limit) if payload.limit is not None else None
+    if limit is not None and limit <= 0:
+        raise HTTPException(status_code=400, detail="limit must be > 0")
+
+    dsn = str(os.getenv("PG_ANALYTICS_DSN", "") or os.getenv("DATABASE_URL", "")).strip()
+    if not dry_run and not dsn:
+        raise HTTPException(status_code=400, detail="PG_ANALYTICS_DSN is not configured")
+
+    schema_sql = (Path(__file__).parent / "analytics_pg" / "schema.sql").resolve()
+    if not schema_sql.exists():
+        raise HTTPException(status_code=500, detail=f"Schema SQL not found: {schema_sql}")
+
+    from fastapi.concurrency import run_in_threadpool
+
+    try:
+        from src.analytics.pg_sync import sync_reports_to_pg
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load PG sync module: {exc}") from exc
+
+    try:
+        summary = await run_in_threadpool(
+            sync_reports_to_pg,
+            dsn=dsn,
+            report_root=REPORTS_DIR,
+            schema_sql_path=schema_sql,
+            limit=limit,
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        logger.exception("PG analytics sync failed")
+        raise HTTPException(status_code=500, detail=f"PG analytics sync failed: {exc}") from exc
+
+    return {
+        "status": "ok",
+        "dry_run": dry_run,
+        "limit": limit,
+        "summary": summary,
+    }
 
 # Serve Reports (e.g. data/out/demo/demo_report.html -> /reports/demo/demo_report.html)
 REPORTS_DIR = Path("data/out")

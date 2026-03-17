@@ -1,4 +1,22 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: speech-scoring-pg
+    environment:
+      - POSTGRES_USER=${PG_USER:-speech}
+      - POSTGRES_PASSWORD=${PG_PASSWORD:-speech123}
+      - POSTGRES_DB=${PG_DB:-speech_analytics}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-speech} -d ${PG_DB:-speech_analytics}"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+    networks:
+      - speech-net
+
   # 后端 API 服务
   api:
     build:
@@ -23,8 +41,10 @@ services:
       - UPLOAD_STORAGE_WARN_GB=${UPLOAD_STORAGE_WARN_GB:-20}
       - YTDLP_PO_TOKEN_FILE=/app/data/yt_po_tokens.json
       - GENTLE_URL=http://gentle:8765
+      - PG_ANALYTICS_DSN=${PG_ANALYTICS_DSN:-}
     depends_on:
       - gentle
+      - postgres
     restart: unless-stopped
     networks:
       - speech-net
