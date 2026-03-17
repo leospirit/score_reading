@@ -1,8 +1,9 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+﻿import { useState, useEffect, useCallback, useMemo, useRef, type ChangeEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Printer, GripVertical, Check, X, Plus, Eye, Camera, Download } from 'lucide-react';
-import JSZip from 'jszip';
+import { GripVertical, Check, X, Plus, Eye } from 'lucide-react';
+import JSZip, { type JSZipObject } from 'jszip';
 import { API_HOST } from '../config/api';
+import { getFeedbackStatusHint } from './reportFeedbackStatus';
 
 // 鍙敤妯″潡瀹氫箟
 interface ModuleConfig {
@@ -57,6 +58,7 @@ interface ReportData {
             phoneme?: string;
             score?: number;
             in_word?: string;
+            tag?: string;
         }>;
     };
     analysis: {
@@ -132,18 +134,104 @@ interface ReportData {
             fun_challenge: string;
         };
     };
+    feedback_override?: {
+        integrated_feedback_text?: string;
+        updated_at?: number;
+        updated_by?: string;
+    };
+    feedback_optimization?: {
+        status?: 'pending' | 'optimizing' | 'frozen' | 'final';
+        version?: number;
+        current_provider?: string;
+        current_text?: string;
+        updated_at?: number;
+        last_error?: string;
+        freeze_reason?: string;
+    };
 }
+
+type FeedbackPhraseCategory = 'praise' | 'issue' | 'advice' | 'encourage';
+type TeacherPhraseItem = {
+    id: string;
+    text: string;
+    category: FeedbackPhraseCategory;
+    use_count?: number;
+    created_at?: number;
+    updated_at?: number;
+    last_used_at?: number;
+    builtin?: boolean;
+};
+type AiFeedbackSuggestion = {
+    id: string;
+    category: FeedbackPhraseCategory;
+    label: string;
+    text: string;
+};
 
 type IntonationWordView = { word: string; is_stressed: boolean; stress_correct: boolean };
 type IntonationSentenceView = { sentence: string; words: IntonationWordView[]; stress_accuracy: number; tip: string };
 type IntonationAnalysisView = { best_sentence?: IntonationSentenceView; problem_sentences: IntonationSentenceView[] };
-type WritableFileLike = { write(data: Blob): Promise<void>; close(): Promise<void> };
-type SaveFileHandleLike = { createWritable(): Promise<WritableFileLike> };
-type DirectoryHandleLike = { getFileHandle(name: string, options: { create: boolean }): Promise<SaveFileHandleLike> };
-type WindowWithFsAccess = Window & {
-    showSaveFilePicker?: (options?: unknown) => Promise<SaveFileHandleLike>;
-    showDirectoryPicker?: (options?: unknown) => Promise<DirectoryHandleLike>;
+type ActionNotice = {
+    type: 'success' | 'error' | 'info';
+    message: string;
+    title?: string;
+    detail?: string;
+    copyValue?: string;
+    copyLabel?: string;
 };
+type DetachedExportStage = {
+    stage: HTMLDivElement;
+    clonedReport: HTMLDivElement;
+    cleanup: () => void;
+};
+type CaptureTemplate = 'classic' | 'aurora' | 'card' | 'mint' | 'sunset' | 'ink' | 'imported';
+type ImportedTemplateAssets = {
+    name: string;
+    topDataUrl: string;
+    middleDataUrl: string;
+    bottomDataUrl: string;
+    topHeightPx: number;
+    bottomHeightPx: number;
+    contentPaddingPx: number;
+};
+type ImportedTemplateManifest = {
+    name?: string;
+    top_height_px?: number;
+    bottom_height_px?: number;
+    content_padding_px?: number;
+    files?: {
+        top?: string;
+        middle?: string;
+        bottom?: string;
+    };
+};
+
+const CAPTURE_TEMPLATE_LABEL: Record<CaptureTemplate, string> = {
+    classic: '经典白底',
+    aurora: '柔彩渐变',
+    card: '卡片海报',
+    mint: '薄荷清新',
+    sunset: '暖阳橙金',
+    ink: '墨蓝课堂',
+    imported: '导入模板',
+};
+const CAPTURE_TEMPLATE_STORAGE_KEY = 'score_reading.capture_template';
+
+function isCaptureTemplate(raw: unknown): raw is CaptureTemplate {
+    if (typeof raw !== 'string') return false;
+    return Object.prototype.hasOwnProperty.call(CAPTURE_TEMPLATE_LABEL, raw);
+}
+
+function readCaptureTemplateFromStorage(): CaptureTemplate {
+    if (typeof window === 'undefined') return 'classic';
+    try {
+        const raw = window.localStorage.getItem(CAPTURE_TEMPLATE_STORAGE_KEY);
+        if (isCaptureTemplate(raw) && raw !== 'imported') return raw;
+    } catch {
+        // ignore
+    }
+    return 'classic';
+}
 
 const getErrorMessage = (value: unknown, fallback: string): string => {
     if (value instanceof Error && value.message) return value.message;
@@ -168,6 +256,66 @@ function formatScoreCompact(value: number, digits = 1): string {
     return rounded.toFixed(digits).replace(/\.0+$/, '').replace(/(\.\d*[1-9])0+$/, '$1');
 }
 
+function formatReportTimestamp(value: string | number | undefined): string {
+    if (typeof value === 'string' && value.trim()) {
+        const trimmed = value.trim();
+        const compactMatch = trimmed.match(/^\d{14}$/);
+        if (compactMatch) {
+            return `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)} ${trimmed.slice(8, 10)}:${trimmed.slice(10, 12)}`;
+        }
+        const d = new Date(trimmed);
+        if (!Number.isNaN(d.getTime())) {
+            return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+        }
+    }
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        const d = new Date(value * 1000);
+        if (!Number.isNaN(d.getTime())) {
+            return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+        }
+    }
+    return '--';
+}
+
+function shortSubmissionId(value: string | null | undefined): string {
+    const raw = String(value || '').trim();
+    if (!raw) return '--';
+    if (raw.length <= 12) return raw;
+    return raw.slice(0, 12);
+}
+
+function selectorSubmissionId(value: string | null | undefined): string {
+    const raw = String(value || '').trim();
+    if (!raw) return '--';
+    const parts = raw.split('_');
+    if (parts.length >= 2 && parts[0] && parts[1]) {
+        return `${parts[0]}_${parts[1]}`;
+    }
+    if (raw.length <= 20) return raw;
+    return raw.slice(0, 20);
+}
+
+function buildIntegratedFeedbackText(integrated: ReportData['engine_raw']['integrated_feedback'] | undefined): string {
+    if (!integrated) return '';
+    const lines: string[] = [];
+    const overall = String(integrated.overall_comment || '').trim();
+    if (overall) lines.push(overall);
+
+    const suggestion = Array.isArray(integrated.specific_suggestions) && integrated.specific_suggestions.length > 0
+        ? String(integrated.specific_suggestions[0] || '').trim()
+        : '';
+    if (suggestion) {
+        const normalized = /^建议[:：]/.test(suggestion) ? suggestion : `建议：${suggestion}`;
+        lines.push(normalized);
+    }
+
+    return lines.join('\n\n').trim();
+}
+
+function sanitizeExportFeedbackText(text: string): string {
+    return text.replace(/^\s*\[ge\]\s*/i, '');
+}
+
 type GradeThresholds = {
     cMin: number;
     bMin: number;
@@ -184,6 +332,412 @@ const DEFAULT_GRADE_THRESHOLDS: GradeThresholds = {
 };
 const SCORE_VIEW_MODE_STORAGE_KEY = 'score_reading.score_view_mode';
 const GRADE_THRESHOLDS_STORAGE_KEY = 'score_reading.grade_thresholds';
+const FEEDBACK_PHRASE_CATEGORY_LABEL: Record<FeedbackPhraseCategory, string> = {
+    praise: '表扬',
+    issue: '问题',
+    advice: '建议',
+    encourage: '鼓励',
+};
+const FEEDBACK_PHRASE_CHIP_CLASS: Record<FeedbackPhraseCategory, string> = {
+    praise: 'border-emerald-300 text-emerald-700 bg-emerald-50 hover:bg-emerald-100',
+    issue: 'border-rose-300 text-rose-700 bg-rose-50 hover:bg-rose-100',
+    advice: 'border-amber-300 text-amber-700 bg-amber-50 hover:bg-amber-100',
+    encourage: 'border-sky-300 text-sky-700 bg-sky-50 hover:bg-sky-100',
+};
+const EXPORT_A4_WIDTH_PX = 1240;
+const EXPORT_PIXEL_RATIO = 2;
+const BATCH_EXPORT_REQUEST_CHUNK_SIZE = 8;
+const TEMPLATE_ZIP_MAX_MB = 20;
+const TEMPLATE_DEFAULT_TOP_HEIGHT_PX = 220;
+const TEMPLATE_DEFAULT_BOTTOM_HEIGHT_PX = 160;
+const TEMPLATE_DEFAULT_CONTENT_PADDING_PX = 72;
+
+const pickZipEntry = (zip: JSZip, names: string[]): JSZipObject | null => {
+    for (const name of names) {
+        const direct = zip.file(name);
+        if (direct) return direct;
+        const bySuffix = zip.file(new RegExp(`${name.replace('.', '\\.')}$`, 'i'));
+        if (bySuffix && bySuffix.length > 0) return bySuffix[0];
+    }
+    return null;
+};
+
+const imageDataUrlFromZipEntry = async (entry: JSZipObject): Promise<string> => {
+    const base64 = await entry.async('base64');
+    const lower = entry.name.toLowerCase();
+    const mime = lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+        ? 'image/jpeg'
+        : lower.endsWith('.webp')
+            ? 'image/webp'
+            : 'image/png';
+    return `data:${mime};base64,${base64}`;
+};
+
+const fileToDataUrl = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(file);
+    });
+};
+
+const blobToBase64 = async (blob: Blob): Promise<string> => {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+};
+
+const clamp = (value: number, min: number, max: number): number => {
+    return Math.min(max, Math.max(min, value));
+};
+
+const loadImageFromDataUrl = (dataUrl: string): Promise<HTMLImageElement> => {
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('图片加载失败'));
+        img.src = dataUrl;
+    });
+};
+
+const cropImageToDataUrl = (
+    image: HTMLImageElement,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+): string => {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(sw));
+    canvas.height = Math.max(1, Math.round(sh));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas context unavailable');
+    ctx.drawImage(
+        image,
+        Math.round(sx),
+        Math.round(sy),
+        Math.round(sw),
+        Math.round(sh),
+        0,
+        0,
+        canvas.width,
+        canvas.height,
+    );
+    return canvas.toDataURL('image/png');
+};
+
+type RowProfile = {
+    r: number;
+    g: number;
+    b: number;
+    edge: number;
+};
+
+const mean = (values: number[]): number => {
+    if (!values.length) return 0;
+    return values.reduce((sum, value) => sum + value, 0) / values.length;
+};
+
+const buildRowProfiles = (image: HTMLImageElement): { rows: RowProfile[]; sampleHeight: number; sourceHeight: number } => {
+    const sourceWidth = Math.max(1, image.naturalWidth || image.width);
+    const sourceHeight = Math.max(1, image.naturalHeight || image.height);
+    const sampleWidth = Math.min(320, sourceWidth);
+    const ratio = sampleWidth / sourceWidth;
+    const sampleHeight = Math.max(240, Math.min(1800, Math.round(sourceHeight * ratio)));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = sampleWidth;
+    canvas.height = sampleHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas context unavailable');
+    ctx.drawImage(image, 0, 0, sampleWidth, sampleHeight);
+
+    const data = ctx.getImageData(0, 0, sampleWidth, sampleHeight).data;
+    const rows: RowProfile[] = [];
+    for (let y = 0; y < sampleHeight; y++) {
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let edge = 0;
+        let prevR = 0;
+        let prevG = 0;
+        let prevB = 0;
+        for (let x = 0; x < sampleWidth; x++) {
+            const idx = (y * sampleWidth + x) * 4;
+            const r = data[idx];
+            const g = data[idx + 1];
+            const b = data[idx + 2];
+            sumR += r;
+            sumG += g;
+            sumB += b;
+            if (x > 0) {
+                edge += Math.abs(r - prevR) + Math.abs(g - prevG) + Math.abs(b - prevB);
+            }
+            prevR = r;
+            prevG = g;
+            prevB = b;
+        }
+        rows.push({
+            r: sumR / sampleWidth,
+            g: sumG / sampleWidth,
+            b: sumB / sampleWidth,
+            edge: edge / Math.max(1, (sampleWidth - 1) * 3 * 255),
+        });
+    }
+    return { rows, sampleHeight, sourceHeight };
+};
+
+const findAutoSliceCuts = (image: HTMLImageElement): { topCutPx: number; bottomCutPx: number } => {
+    const { rows, sampleHeight, sourceHeight } = buildRowProfiles(image);
+    const edges = rows.map((row) => row.edge);
+    const smoothEdges = edges.map((_, y) => {
+        const win = [
+            edges[Math.max(0, y - 2)],
+            edges[Math.max(0, y - 1)],
+            edges[y],
+            edges[Math.min(sampleHeight - 1, y + 1)],
+            edges[Math.min(sampleHeight - 1, y + 2)],
+        ];
+        return mean(win);
+    });
+
+    const topMin = Math.round(sampleHeight * 0.1);
+    const topMax = Math.round(sampleHeight * 0.42);
+    const bottomMin = Math.round(sampleHeight * 0.56);
+    const bottomMax = Math.round(sampleHeight * 0.92);
+    const topTarget = Math.round(sampleHeight * 0.22);
+    const bottomTarget = Math.round(sampleHeight * 0.82);
+    const middleTarget = Math.round(sampleHeight * 0.58);
+    const minMiddle = Math.max(50, Math.round(sampleHeight * 0.26));
+
+    let bestTop = topTarget;
+    let bestBottom = bottomTarget;
+    let bestScore = Number.POSITIVE_INFINITY;
+
+    for (let top = topMin; top <= topMax; top++) {
+        for (let bottom = bottomMin; bottom <= bottomMax; bottom++) {
+            const middle = bottom - top;
+            if (middle < minMiddle) continue;
+
+            const a = rows[top];
+            const b = rows[bottom];
+            const colorDiff =
+                (Math.abs(a.r - b.r) + Math.abs(a.g - b.g) + Math.abs(a.b - b.b)) / (3 * 255);
+            const edgePenalty = smoothEdges[top] + smoothEdges[bottom];
+            const positionPenalty =
+                Math.abs(top - topTarget) / sampleHeight +
+                Math.abs(bottom - bottomTarget) / sampleHeight;
+            const middlePenalty = Math.abs(middle - middleTarget) / sampleHeight;
+            const score = colorDiff * 0.62 + edgePenalty * 0.2 + positionPenalty * 0.1 + middlePenalty * 0.08;
+
+            if (score < bestScore) {
+                bestScore = score;
+                bestTop = top;
+                bestBottom = bottom;
+            }
+        }
+    }
+
+    const sampleToSource = (y: number) => Math.round((y / Math.max(1, sampleHeight - 1)) * Math.max(1, sourceHeight - 1));
+    let topCutPx = sampleToSource(bestTop);
+    let bottomCutPx = sampleToSource(bestBottom);
+
+    const minTopPx = Math.max(80, Math.round(sourceHeight * 0.1));
+    const minBottomPx = Math.max(80, Math.round(sourceHeight * 0.1));
+    const minMiddlePx = Math.max(120, Math.round(sourceHeight * 0.22));
+
+    topCutPx = clamp(topCutPx, minTopPx, sourceHeight - minBottomPx - minMiddlePx);
+    bottomCutPx = clamp(bottomCutPx, topCutPx + minMiddlePx, sourceHeight - minBottomPx);
+
+    return { topCutPx, bottomCutPx };
+};
+
+const getTemplateCaptureStyle = (
+    template: CaptureTemplate,
+    _importedTemplate: ImportedTemplateAssets | null,
+): { backgroundColor: string; style: Record<string, string> } => {
+    if (template === 'imported') {
+        return {
+            backgroundColor: '#ffffff',
+            style: {
+                background: '#ffffff',
+                padding: '0px',
+                borderRadius: '0px',
+            },
+        };
+    }
+    if (template === 'aurora') {
+        return {
+            backgroundColor: '#f4f7ff',
+            style: {
+                background: 'radial-gradient(90% 80% at 12% 8%, rgba(56,189,248,0.22), transparent 60%), radial-gradient(90% 80% at 92% 10%, rgba(251,113,133,0.18), transparent 58%), linear-gradient(160deg, #f8fbff 0%, #eef4ff 100%)',
+                padding: '72px',
+                borderRadius: '24px',
+            },
+        };
+    }
+    if (template === 'card') {
+        return {
+            backgroundColor: '#eef2f7',
+            style: {
+                background: 'linear-gradient(160deg, #f7f9fc 0%, #edf2f8 100%)',
+                padding: '64px',
+                borderRadius: '22px',
+            },
+        };
+    }
+    if (template === 'mint') {
+        return {
+            backgroundColor: '#f2fbf8',
+            style: {
+                background: 'radial-gradient(95% 85% at 10% 8%, rgba(45, 212, 191, 0.20), transparent 62%), radial-gradient(85% 78% at 92% 12%, rgba(16, 185, 129, 0.16), transparent 60%), linear-gradient(170deg, #f4fffb 0%, #edf8f5 100%)',
+                padding: '66px',
+                borderRadius: '24px',
+            },
+        };
+    }
+    if (template === 'sunset') {
+        return {
+            backgroundColor: '#fff7ef',
+            style: {
+                background: 'radial-gradient(88% 82% at 14% 10%, rgba(251, 146, 60, 0.18), transparent 60%), radial-gradient(90% 84% at 90% 12%, rgba(234, 179, 8, 0.18), transparent 62%), linear-gradient(165deg, #fff9f1 0%, #fff1de 100%)',
+                padding: '66px',
+                borderRadius: '24px',
+            },
+        };
+    }
+    if (template === 'ink') {
+        return {
+            backgroundColor: '#edf3ff',
+            style: {
+                background: 'radial-gradient(90% 80% at 12% 9%, rgba(37, 99, 235, 0.16), transparent 62%), radial-gradient(88% 76% at 90% 11%, rgba(30, 64, 175, 0.18), transparent 60%), linear-gradient(160deg, #f6f9ff 0%, #eaf1ff 100%)',
+                padding: '66px',
+                borderRadius: '24px',
+            },
+        };
+    }
+    return {
+        backgroundColor: '#ffffff',
+        style: {
+            background: '#ffffff',
+            padding: '54px',
+            borderRadius: '0px',
+        },
+    };
+};
+
+const waitForNextFrame = async (): Promise<void> => {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+};
+
+const createDetachedExportStage = (
+    sourceNode: HTMLDivElement,
+    widthPx: number,
+    templateStyle: { backgroundColor: string; style: Record<string, string> },
+): DetachedExportStage => {
+    const stage = document.createElement('div');
+    stage.setAttribute('data-export-stage', 'report-builder');
+    Object.assign(stage.style, {
+        position: 'fixed',
+        left: '-20000px',
+        top: '0',
+        width: `${widthPx}px`,
+        margin: '0',
+        padding: '0',
+        zIndex: '-1',
+        opacity: '1',
+        pointerEvents: 'none',
+        overflow: 'hidden',
+        background: templateStyle.backgroundColor,
+        display: 'flex',
+        justifyContent: 'center',
+        alignItems: 'flex-start',
+    });
+
+    const clonedReport = sourceNode.cloneNode(true) as HTMLDivElement;
+    Object.assign(clonedReport.style, {
+        width: `${widthPx}px`,
+        maxWidth: `${widthPx}px`,
+        minWidth: `${widthPx}px`,
+        margin: '0 auto',
+        transform: 'none',
+        boxSizing: 'border-box',
+        ...templateStyle.style,
+    });
+
+    clonedReport.querySelectorAll('.export-hidden').forEach((node) => {
+        if (node instanceof HTMLElement) {
+            node.style.display = 'none';
+        }
+    });
+
+    clonedReport.querySelectorAll('[data-export-feedback-content]').forEach((node) => {
+        if (node instanceof HTMLElement) {
+            node.textContent = sanitizeExportFeedbackText(node.textContent || '');
+        }
+    });
+
+    stage.appendChild(clonedReport);
+    document.body.appendChild(stage);
+
+    return {
+        stage,
+        clonedReport,
+        cleanup: () => {
+            stage.remove();
+        },
+    };
+};
+
+function normalizeFeedbackPhraseCategory(raw: unknown): FeedbackPhraseCategory {
+    const value = String(raw || '').trim().toLowerCase();
+    if (value === 'issue' || value === 'advice' || value === 'encourage' || value === 'praise') return value;
+    return 'praise';
+}
+
+function parseTeacherPhraseItem(raw: unknown): TeacherPhraseItem | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const source = raw as {
+        id?: unknown;
+        text?: unknown;
+        category?: unknown;
+        use_count?: unknown;
+        created_at?: unknown;
+        updated_at?: unknown;
+        last_used_at?: unknown;
+        builtin?: unknown;
+    };
+    const id = String(source.id || '').trim();
+    const text = String(source.text || '').trim();
+    if (!id || !text) return null;
+    return {
+        id,
+        text,
+        category: normalizeFeedbackPhraseCategory(source.category),
+        use_count: Number(source.use_count ?? 0),
+        created_at: Number(source.created_at ?? 0),
+        updated_at: Number(source.updated_at ?? 0),
+        last_used_at: Number(source.last_used_at ?? 0),
+        builtin: Boolean(source.builtin),
+    };
+}
+
+function sortTeacherPhraseItems(items: TeacherPhraseItem[]): TeacherPhraseItem[] {
+    return [...items].sort((a, b) => {
+        const useDiff = Number(b.use_count || 0) - Number(a.use_count || 0);
+        if (useDiff !== 0) return useDiff;
+        const recentDiff = Number(b.last_used_at || 0) - Number(a.last_used_at || 0);
+        if (recentDiff !== 0) return recentDiff;
+        const updateDiff = Number(b.updated_at || 0) - Number(a.updated_at || 0);
+        if (updateDiff !== 0) return updateDiff;
+        return a.text.localeCompare(b.text);
+    });
+}
 
 function readScoreViewModeFromStorage(): 'score' | 'grade' {
     if (typeof window === 'undefined') return 'score';
@@ -323,6 +877,27 @@ function normalizeWordToken(rawText: string): string {
     return String(rawText || '').toLowerCase().replace(/[^a-z']/g, '');
 }
 
+function extractNormalizedWordTokens(rawText: string): string[] {
+    const matches = String(rawText || '').match(/[A-Za-z']+/g) || [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const token of matches) {
+        const normalized = normalizeWordToken(token);
+        if (!normalized || seen.has(normalized)) continue;
+        seen.add(normalized);
+        out.push(normalized);
+    }
+    return out;
+}
+
+function normalizePhonemeToken(rawText: string): string {
+    return String(rawText || '')
+        .trim()
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/[0-2]$/g, '')
+        .toUpperCase();
+}
+
 function buildScriptAnchoredWords(
     scriptText: string,
     words: ReportData['alignment']['words'],
@@ -451,17 +1026,17 @@ function deriveIntonationFallback(words: ReportData['alignment']['words']): Into
         sentence: best.sentence,
         words: best.words,
         stress_accuracy: best.stress_accuracy,
-        tip: '重音分布自然，继续保持这个节奏。',
+        tip: '这句关键词比较突出，重弱分布较自然。继续保持这个节奏。',
     };
 
     const issueText = worst.issueWords.length
         ? `重点改进：${worst.issueWords.join(' / ')}`
-        : '重点改进：加强重音对比。';
+        : '重点改进：加强重弱对比。';
     const worstSentence: IntonationSentenceView = {
         sentence: worst.sentence,
         words: worst.words,
         stress_accuracy: worst.stress_accuracy,
-        tip: `${issueText} 做法：重读词稍微拉长，功能词轻读短读。`,
+        tip: `${issueText} 做法：让关键词更突出，连接词更轻一些。`,
     };
 
     return {
@@ -473,13 +1048,6 @@ function deriveIntonationFallback(words: ReportData['alignment']['words']): Into
 export default function ReportBuilder() {
     const REQUEST_TIMEOUT_MS = 15000;
     const [searchParams] = useSearchParams();
-    const mode = searchParams.get('mode') === 'push' ? 'push' : 'export';
-    const reportCenterModeTitle = mode === 'push' ? '企业微信推送' : mode === 'export' ? '报告导出' : '报告中心';
-    const reportCenterModeDescription = mode === 'push'
-        ? '从首页进入企业微信推送时，先选中目标报告，再继续后续分享。'
-        : mode === 'export'
-            ? '从首页进入报告导出时，先选中报告，再执行导出或打印。'
-            : '请先选中目标报告，再执行导出或推送。';
     const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
     const [reportData, setReportData] = useState<ReportData | null>(null);
     const [reports, setReports] = useState<Array<{ id: string; student_name: string; score: number }>>([]);
@@ -488,17 +1056,35 @@ export default function ReportBuilder() {
     );
     const [draggedModule, setDraggedModule] = useState<string | null>(null);
     const [isCapturing, setIsCapturing] = useState(false);
+    const [singleExportStatus, setSingleExportStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+    const [captureTemplate, setCaptureTemplate] = useState<CaptureTemplate>(() => readCaptureTemplateFromStorage());
+    const [importedTemplate, setImportedTemplate] = useState<ImportedTemplateAssets | null>(null);
     const [scoreViewMode, setScoreViewMode] = useState<'score' | 'grade'>(() => readScoreViewModeFromStorage());
     const [gradeThresholds, setGradeThresholds] = useState<GradeThresholds>(() => readGradeThresholdsFromStorage());
 
     // 鎵归噺鐢熸垚鐩稿叧鐘舵€?
     const [selectedReportIds, setSelectedReportIds] = useState<Set<string>>(new Set());
     const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0, name: '' });
-    const [actionNotice, setActionNotice] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+    const [batchExportStatus, setBatchExportStatus] = useState<'idle' | 'saving' | 'saved' | 'partial' | 'error'>('idle');
+    const [batchExportSavedCount, setBatchExportSavedCount] = useState(0);
+    const [actionNotice, setActionNotice] = useState<ActionNotice | null>(null);
+    const [noticeCopyState, setNoticeCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+    const [isEditingFeedback, setIsEditingFeedback] = useState(false);
+    const [feedbackDraft, setFeedbackDraft] = useState('');
+    const [isSavingFeedback, setIsSavingFeedback] = useState(false);
+    const [teacherPhrases, setTeacherPhrases] = useState<TeacherPhraseItem[]>([]);
+    const [isLoadingTeacherPhrases, setIsLoadingTeacherPhrases] = useState(false);
+    const [isAddingTeacherPhrase, setIsAddingTeacherPhrase] = useState(false);
+    const [isDeletingTeacherPhraseId, setIsDeletingTeacherPhraseId] = useState('');
+    const [newTeacherPhraseText, setNewTeacherPhraseText] = useState('');
+    const [newTeacherPhraseCategory, setNewTeacherPhraseCategory] = useState<FeedbackPhraseCategory>('praise');
 
     const reportRef = useRef<HTMLDivElement>(null);
-    const win = window as WindowWithFsAccess;
-    const fetchWithTimeout = async (
+    const templateZipInputRef = useRef<HTMLInputElement>(null);
+    const templateImageInputRef = useRef<HTMLInputElement>(null);
+    const templateSingleImageInputRef = useRef<HTMLInputElement>(null);
+    const feedbackEditorRef = useRef<HTMLTextAreaElement>(null);
+    const fetchWithTimeout = useCallback(async (
         input: RequestInfo | URL,
         init?: RequestInit,
         timeoutMs: number = REQUEST_TIMEOUT_MS
@@ -521,7 +1107,7 @@ export default function ReportBuilder() {
         } finally {
             window.clearTimeout(timer);
         }
-    };
+    }, [REQUEST_TIMEOUT_MS]);
 
     const lowConfidenceTimeline = useMemo(() => {
         if (!reportData) return false;
@@ -595,7 +1181,24 @@ export default function ReportBuilder() {
         void syncScoreDisplaySettings();
     }, [selectedReportId, syncScoreDisplaySettings]);
 
+    useEffect(() => {
+        if (captureTemplate === 'imported' && !importedTemplate) {
+            setCaptureTemplate(readCaptureTemplateFromStorage());
+            return;
+        }
+        if (captureTemplate === 'imported') return;
+        try {
+            window.localStorage.setItem(CAPTURE_TEMPLATE_STORAGE_KEY, captureTemplate);
+        } catch {
+            // ignore
+        }
+    }, [captureTemplate, importedTemplate]);
+
     const readingDisplayWords = useMemo(() => {
+        const serverReadingWords = (reportData as ReportData & { reading_words?: ReportData['alignment']['words'] })?.reading_words;
+        if (Array.isArray(serverReadingWords) && serverReadingWords.length > 0) {
+            return serverReadingWords;
+        }
         const scriptText = String(reportData?.script_text || '');
         const missingIndices = Array.isArray(reportData?.analysis?.missing_indices) ? reportData.analysis.missing_indices : [];
         return buildScriptAnchoredWords(scriptText, displayWords, missingIndices);
@@ -630,7 +1233,7 @@ export default function ReportBuilder() {
 
     const feedbackSourceTag = useMemo(() => {
         const rawTag = String(reportData?.engine_raw?.feedback_source_tag || '').trim().toLowerCase();
-        if (rawTag === 'ge' || rawTag === 'az') return rawTag;
+        if (rawTag === 'db' || rawTag === 'ge' || rawTag === 'az') return rawTag;
         const source = String(reportData?.engine_raw?.source || '').toLowerCase();
         const annotationSource = String(reportData?.engine_raw?.annotation_source || '').toLowerCase();
         if (source.includes('gemini')) return 'ge';
@@ -638,35 +1241,162 @@ export default function ReportBuilder() {
         return '';
     }, [reportData]);
 
+    const baseIntegratedFeedbackText = useMemo(
+        () => buildIntegratedFeedbackText(reportData?.engine_raw?.integrated_feedback),
+        [reportData],
+    );
+
+    const activeIntegratedFeedbackText = useMemo(() => {
+        const overrideText = String(reportData?.feedback_override?.integrated_feedback_text || '').trim();
+        return overrideText || baseIntegratedFeedbackText;
+    }, [reportData, baseIntegratedFeedbackText]);
+
+    const feedbackStatusHint = useMemo(
+        () => getFeedbackStatusHint({
+            feedbackSourceTag,
+            feedbackOptimization: reportData?.feedback_optimization,
+        }),
+        [feedbackSourceTag, reportData?.feedback_optimization],
+    );
+
+    const hasFeedbackOverride = useMemo(
+        () => String(reportData?.feedback_override?.integrated_feedback_text || '').trim().length > 0,
+        [reportData],
+    );
+
+    const feedbackOverrideUpdatedAt = useMemo(() => {
+        const ts = Number(reportData?.feedback_override?.updated_at || 0);
+        return Number.isFinite(ts) && ts > 0 ? ts : 0;
+    }, [reportData]);
+
+    const aiFeedbackSuggestions = useMemo<AiFeedbackSuggestion[]>(() => {
+        const focusWordRaw = reportData?.analysis?.weak_words?.[0];
+        const focusWord = String(focusWordRaw || '').trim();
+        const coreWord = focusWord || '目标单词';
+        return [
+            {
+                id: 'ai_praise_fact',
+                category: 'praise' as const,
+                label: '事实表扬',
+                text: '这次朗读语气自然，整体节奏比较稳定。',
+            },
+            {
+                id: 'ai_issue_focus',
+                category: 'issue' as const,
+                label: '关键问题',
+                text: `最核心需要改进的是“${coreWord}”。`,
+            },
+            {
+                id: 'ai_advice_drill',
+                category: 'advice' as const,
+                label: '针对性建议',
+                text: `建议：把“${coreWord}”慢读3遍，再放回原句连读3遍，每次录音回听自检。`,
+            },
+        ];
+    }, [reportData]);
+
+    const teacherPhraseSuggestions = useMemo(() => {
+        const seen = new Set<string>(aiFeedbackSuggestions.map((row) => row.text.trim().toLowerCase()));
+        return teacherPhrases.filter((row) => {
+            const key = row.text.trim().toLowerCase();
+            if (!key || seen.has(key)) return false;
+            seen.add(key);
+            return true;
+        });
+    }, [aiFeedbackSuggestions, teacherPhrases]);
+
     const isAzureSource = useMemo(() => {
         const source = String(reportData?.engine_raw?.source || '').toLowerCase();
         return source.includes('azure');
     }, [reportData]);
 
-    const lowFactorWordSet = useMemo(() => {
-        const set = new Set<string>();
-        const phonemes = reportData?.alignment?.phonemes;
-        if (Array.isArray(phonemes)) {
-            phonemes.forEach((ph) => {
-                if (!ph || typeof ph !== 'object') return;
-                const score = Number(ph.score ?? 100);
-                if (!Number.isFinite(score) || score >= 50) return;
-                const token = normalizeWordToken(String(ph.in_word || ''));
-                if (token) set.add(token);
-            });
-        }
-        const mistakes = reportData?.analysis?.mistakes;
-        if (!Array.isArray(mistakes)) return set;
-        mistakes.forEach((item) => {
-            if (!item || typeof item !== 'object') return;
-            const type = String((item as { type?: unknown }).type || '').toLowerCase();
-            const score = Number((item as { score?: unknown }).score);
-            if (type !== 'accuracy' || !Number.isFinite(score) || score >= 50) return;
-            const token = normalizeWordToken(String((item as { word?: unknown }).word || (item as { target?: unknown }).target || ''));
-            if (token) set.add(token);
-        });
-        return set;
+    const focusWordPhonemePairs = useMemo(() => {
+        const focusWords = Array.isArray(reportData?.analysis?.weak_words)
+            ? reportData.analysis.weak_words.slice(0, 8)
+            : [];
+        const phonemeRows = Array.isArray(reportData?.alignment?.phonemes)
+            ? reportData.alignment.phonemes
+            : [];
+        const okThreshold = 85;
+
+        return focusWords
+            .map((rawWord) => {
+                const word = String(rawWord || '').trim();
+                const focusTokens = new Set(extractNormalizedWordTokens(word));
+                const seenPhonemes = new Set<string>();
+                const phonemes = phonemeRows
+                    .filter((row) => {
+                        const inWordTokens = extractNormalizedWordTokens(row?.in_word || '');
+                        return inWordTokens.some((token) => focusTokens.has(token));
+                    })
+                    .sort((left, right) => Number(left?.score ?? 999) - Number(right?.score ?? 999))
+                    .flatMap((row) => {
+                        const token = normalizePhonemeToken(row?.phoneme || '');
+                        const tag = String(row?.tag || '').trim().toLowerCase();
+                        const score = Number(row?.score ?? 0);
+                        if (!token || seenPhonemes.has(token)) return [];
+                        if (tag === 'ok' && Number.isFinite(score) && score >= okThreshold) return [];
+                        seenPhonemes.add(token);
+                        return [token];
+                    })
+                    .slice(0, 3);
+
+                return { word, phonemes };
+            })
+            .filter((item) => item.word);
     }, [reportData]);
+    const selectedReportSummary = useMemo(() => {
+        if (!selectedReportId) return null;
+        return reports.find((item) => item.id === selectedReportId) || null;
+    }, [reports, selectedReportId]);
+    const mode = searchParams.get('mode') === 'push' ? 'push' : 'export';
+    const isPushMode = mode === 'push';
+    const isExportMode = mode === 'export';
+    const reportCenterMode = isPushMode
+        ? {
+            title: '企业微信推送',
+            summary: '从首页进入企业微信推送时，先选中目标报告，再继续后续分享与家校触达。',
+            helper: '当前模式会把报告中心作为企业微信推送入口，同时保留报告导出能力。',
+        }
+        : isExportMode ? {
+            title: '报告导出',
+            summary: '从首页进入报告导出时，先选中报告，再执行单张导出、批量导出或打印。',
+            helper: '当前模式会优先强调报告导出，同时保留企业微信推送入口的兼容承接。',
+        } : {
+            title: '报告中心',
+            summary: '请先选中目标报告，再执行导出、打印或后续推送。',
+            helper: '当前模式未指定，将按默认报告中心流程展示。',
+        };
+    const loadTeacherPhrases = useCallback(async (silent = true) => {
+        setIsLoadingTeacherPhrases(true);
+        try {
+            const res = await fetchWithTimeout(`${API_HOST}/api/teacher-phrases`, undefined, 10000);
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const detail = String((payload as { detail?: unknown }).detail || `HTTP ${res.status}`);
+                throw new Error(detail);
+            }
+            const itemsRaw = (payload as { items?: unknown }).items;
+            const items = Array.isArray(itemsRaw)
+                ? itemsRaw.map(parseTeacherPhraseItem).filter((row): row is TeacherPhraseItem => Boolean(row))
+                : [];
+            setTeacherPhrases(sortTeacherPhraseItems(items));
+        } catch (err) {
+            if (!silent) {
+                setActionNotice({
+                    type: 'error',
+                    message: formatActionError('Load teacher phrase bank', err, 'Unknown error'),
+                });
+            }
+            console.error('Failed to load teacher phrase bank:', err);
+        } finally {
+            setIsLoadingTeacherPhrases(false);
+        }
+    }, [fetchWithTimeout]);
+
+    useEffect(() => {
+        void loadTeacherPhrases(true);
+    }, [loadTeacherPhrases]);
 
     useEffect(() => {
         let cancelled = false;
@@ -693,7 +1423,50 @@ export default function ReportBuilder() {
         return () => {
             cancelled = true;
         };
-    }, []);
+    }, [fetchWithTimeout]);
+
+    const fetchReportDataById = useCallback(async (reportId: string): Promise<ReportData> => {
+        const res = await fetchWithTimeout(`${API_HOST}/api/reports/${reportId}/data`);
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+        }
+        return await res.json() as ReportData;
+    }, [fetchWithTimeout]);
+
+    const freezeReportFeedback = useCallback(async (reportId: string) => {
+        const res = await fetchWithTimeout(
+            `${API_HOST}/api/reports/${reportId}/freeze-feedback`,
+            { method: 'POST' },
+            15000,
+        );
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            const detail = String((payload as { detail?: unknown }).detail || `HTTP ${res.status}`);
+            throw new Error(detail);
+        }
+        return payload as {
+            feedback_optimization?: ReportData['feedback_optimization'];
+            feedback_override?: ReportData['feedback_override'];
+        };
+    }, [fetchWithTimeout]);
+
+    const freezeBatchFeedback = useCallback(async () => {
+        const res = await fetchWithTimeout(
+            `${API_HOST}/api/reports/freeze-feedback-batch`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ reason: 'batch_export' }),
+            },
+            30000,
+        );
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            const detail = String((payload as { detail?: unknown }).detail || `HTTP ${res.status}`);
+            throw new Error(detail);
+        }
+        return payload as { frozen_count?: number };
+    }, [fetchWithTimeout]);
 
     useEffect(() => {
         if (!selectedReportId) {
@@ -703,13 +1476,9 @@ export default function ReportBuilder() {
         let cancelled = false;
         const loadReportData = async () => {
             try {
-                const res = await fetchWithTimeout(`${API_HOST}/api/reports/${selectedReportId}/data`);
-                if (!res.ok) {
-                    throw new Error(`HTTP ${res.status}`);
-                }
-                const data = await res.json();
+                const data = await fetchReportDataById(selectedReportId);
                 if (cancelled) return;
-                setReportData(data as ReportData);
+                setReportData(data);
             } catch (err) {
                 if (cancelled) return;
                 console.error(`Failed to load report data for ${selectedReportId}:`, err);
@@ -724,12 +1493,83 @@ export default function ReportBuilder() {
         return () => {
             cancelled = true;
         };
+    }, [selectedReportId, fetchReportDataById]);
+
+    useEffect(() => {
+        const status = String(reportData?.feedback_optimization?.status || '').trim().toLowerCase();
+        const updatedAt = Number(reportData?.feedback_optimization?.updated_at || 0);
+        if (!selectedReportId) return;
+        if (isCapturing) return;
+        if (!(status === 'optimizing' || (status === 'pending' && updatedAt === 0))) return;
+
+        const timer = window.setTimeout(async () => {
+            try {
+                const data = await fetchReportDataById(selectedReportId);
+                setReportData(data);
+            } catch (err) {
+                console.error(`Failed to refresh feedback optimization for ${selectedReportId}:`, err);
+            }
+        }, 4000);
+
+        return () => window.clearTimeout(timer);
+    }, [
+        selectedReportId,
+        reportData?.feedback_optimization?.status,
+        reportData?.feedback_optimization?.updated_at,
+        reportData?.feedback_optimization?.version,
+        isCapturing,
+        fetchReportDataById,
+    ]);
+
+    useEffect(() => {
+        setIsEditingFeedback(false);
+        setIsSavingFeedback(false);
+        setFeedbackDraft(activeIntegratedFeedbackText);
+    }, [selectedReportId, activeIntegratedFeedbackText]);
+
+    useEffect(() => {
+        setSingleExportStatus('idle');
+        setBatchExportStatus('idle');
+        setBatchExportSavedCount(0);
     }, [selectedReportId]);
+
+    useEffect(() => {
+        setBatchExportStatus('idle');
+        setBatchExportSavedCount(0);
+    }, [selectedReportIds]);
 
     useEffect(() => {
         if (!actionNotice) return;
         const timer = window.setTimeout(() => setActionNotice(null), 5000);
         return () => window.clearTimeout(timer);
+    }, [actionNotice]);
+
+    useEffect(() => {
+        setNoticeCopyState('idle');
+    }, [actionNotice]);
+
+    const exportStatusHint = useMemo(() => {
+        if (singleExportStatus === 'saving') return '正在导出当前报告...';
+        if (singleExportStatus === 'saved') return '已保存到后端输出目录';
+        if (singleExportStatus === 'error') return '导出失败，请重试';
+        if (batchExportStatus === 'saving' && batchProgress.total > 0) {
+            return `正在导出 ${batchProgress.current}/${batchProgress.total}`;
+        }
+        if (batchExportStatus === 'saved') return `已保存到后端输出目录，共 ${batchExportSavedCount} 份`;
+        if (batchExportStatus === 'partial') return '批量导出已完成，部分文件保存失败';
+        if (batchExportStatus === 'error') return '导出失败，请重试';
+        return '';
+    }, [batchExportSavedCount, batchExportStatus, batchProgress.current, batchProgress.total, singleExportStatus]);
+
+    const handleCopyNoticeValue = useCallback(async () => {
+        if (!actionNotice?.copyValue) return;
+        try {
+            await navigator.clipboard.writeText(actionNotice.copyValue);
+            setNoticeCopyState('copied');
+        } catch (err) {
+            console.error('Failed to copy export path:', err);
+            setNoticeCopyState('failed');
+        }
     }, [actionNotice]);
 
     const handleDragStart = (moduleId: string) => setDraggedModule(moduleId);
@@ -748,57 +1588,543 @@ export default function ReportBuilder() {
     const resetToDefault = () => setSelectedModules(AVAILABLE_MODULES.filter(m => m.isDefault).map(m => m.id));
     const handlePrint = useCallback(() => window.print(), []);
 
-    // 鎴浘鍔熻兘 - 浣跨敤鍙﹀瓨涓哄璇濇
-    const handleCapture = async () => {
-        if (!reportRef.current || !reportData) return;
+    const handleStartEditFeedback = () => {
+        setFeedbackDraft(activeIntegratedFeedbackText);
+        setIsEditingFeedback(true);
+        if (teacherPhrases.length === 0) {
+            void loadTeacherPhrases(true);
+        }
+        window.requestAnimationFrame(() => {
+            feedbackEditorRef.current?.focus();
+            const length = feedbackEditorRef.current?.value.length || 0;
+            feedbackEditorRef.current?.setSelectionRange(length, length);
+        });
+    };
+
+    const handleCancelEditFeedback = () => {
+        setFeedbackDraft(activeIntegratedFeedbackText);
+        setIsEditingFeedback(false);
+    };
+
+    const trackTeacherPhraseUsage = useCallback(async (phraseId: string) => {
+        const id = String(phraseId || '').trim();
+        if (!id) return;
+        try {
+            const res = await fetchWithTimeout(
+                `${API_HOST}/api/teacher-phrases/use`,
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ phrase_id: id }),
+                },
+                8000,
+            );
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) return;
+            const parsed = parseTeacherPhraseItem((payload as { item?: unknown }).item);
+            if (!parsed) return;
+            setTeacherPhrases((prev) => {
+                const next = [...prev];
+                const idx = next.findIndex((row) => row.id === parsed.id);
+                if (idx >= 0) {
+                    next[idx] = parsed;
+                    return sortTeacherPhraseItems(next);
+                }
+                next.push(parsed);
+                return sortTeacherPhraseItems(next);
+            });
+        } catch (err) {
+            console.error('Failed to track teacher phrase usage:', err);
+        }
+    }, [fetchWithTimeout]);
+
+    const handleAddTeacherPhrase = useCallback(async () => {
+        const text = String(newTeacherPhraseText || '').trim();
+        if (!text) return;
+        if (text.length > 220) {
+            setActionNotice({ type: 'error', message: '常用语过长（最多 220 字）。' });
+            return;
+        }
+        setIsAddingTeacherPhrase(true);
+        setActionNotice(null);
+        try {
+            const res = await fetchWithTimeout(
+                `${API_HOST}/api/teacher-phrases`,
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        text,
+                        category: newTeacherPhraseCategory,
+                    }),
+                },
+                10000,
+            );
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const detail = String((payload as { detail?: unknown }).detail || `HTTP ${res.status}`);
+                throw new Error(detail);
+            }
+            const parsed = parseTeacherPhraseItem((payload as { item?: unknown }).item);
+            if (parsed) {
+                setTeacherPhrases((prev) => {
+                    const next = [...prev];
+                    const idx = next.findIndex((row) => row.id === parsed.id);
+                    if (idx >= 0) {
+                        next[idx] = parsed;
+                    } else {
+                        next.push(parsed);
+                    }
+                    return sortTeacherPhraseItems(next);
+                });
+            }
+            setNewTeacherPhraseText('');
+            setActionNotice({ type: 'success', message: '已加入教师常用语词库。' });
+        } catch (err) {
+            console.error('Failed to add teacher phrase:', err);
+            setActionNotice({
+                type: 'error',
+                message: formatActionError('Add teacher phrase', err, 'Unknown error'),
+            });
+        } finally {
+            setIsAddingTeacherPhrase(false);
+        }
+    }, [fetchWithTimeout, newTeacherPhraseCategory, newTeacherPhraseText]);
+
+    const handleDeleteTeacherPhrase = useCallback(async (phraseId: string) => {
+        const id = String(phraseId || '').trim();
+        if (!id) return;
+        setIsDeletingTeacherPhraseId(id);
+        setActionNotice(null);
+        try {
+            const res = await fetchWithTimeout(
+                `${API_HOST}/api/teacher-phrases/${encodeURIComponent(id)}`,
+                { method: 'DELETE' },
+                10000,
+            );
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const detail = String((payload as { detail?: unknown }).detail || `HTTP ${res.status}`);
+                throw new Error(detail);
+            }
+            setTeacherPhrases((prev) => prev.filter((row) => row.id !== id));
+            setActionNotice({ type: 'success', message: '已删除教师自定义短语。' });
+        } catch (err) {
+            console.error('Failed to delete teacher phrase:', err);
+            setActionNotice({
+                type: 'error',
+                message: formatActionError('Delete teacher phrase', err, 'Unknown error'),
+            });
+        } finally {
+            setIsDeletingTeacherPhraseId('');
+        }
+    }, [fetchWithTimeout]);
+
+    const insertFeedbackPhrase = (phrase: { id?: string; text: string } | string) => {
+        const text = typeof phrase === 'string' ? String(phrase || '').trim() : String(phrase?.text || '').trim();
+        const phraseId = typeof phrase === 'string' ? '' : String(phrase?.id || '').trim();
+        if (!text) return;
+        const textarea = feedbackEditorRef.current;
+        if (!textarea) {
+            setFeedbackDraft((prev) => `${String(prev || '').trim()}\n${text}`.trim());
+            if (phraseId) void trackTeacherPhraseUsage(phraseId);
+            return;
+        }
+        const start = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : textarea.value.length;
+        const end = Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : start;
+        const current = textarea.value;
+        const prefix = current.slice(0, start);
+        const suffix = current.slice(end);
+        const needsBreak = prefix.length > 0 && !/\s$/.test(prefix);
+        const insertion = `${needsBreak ? '\n' : ''}${text}`;
+        const nextValue = `${prefix}${insertion}${suffix}`;
+        const caret = (prefix + insertion).length;
+        setFeedbackDraft(nextValue);
+        window.requestAnimationFrame(() => {
+            if (!feedbackEditorRef.current) return;
+            feedbackEditorRef.current.focus();
+            feedbackEditorRef.current.setSelectionRange(caret, caret);
+        });
+        if (phraseId) void trackTeacherPhraseUsage(phraseId);
+    };
+
+    const handleSaveFeedbackOverride = async () => {
+        if (!selectedReportId) return;
+        const text = String(feedbackDraft || '').trim();
+        if (!text) {
+            setActionNotice({ type: 'error', message: '反馈内容不能为空。' });
+            return;
+        }
+        setIsSavingFeedback(true);
+        setActionNotice(null);
+        try {
+            const res = await fetchWithTimeout(
+                `${API_HOST}/api/reports/${selectedReportId}/feedback-override`,
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ integrated_feedback_text: text }),
+                },
+                15000,
+            );
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const detail = String((payload as { detail?: unknown }).detail || `HTTP ${res.status}`);
+                throw new Error(detail);
+            }
+            const override = (payload as { feedback_override?: ReportData['feedback_override'] }).feedback_override || {
+                integrated_feedback_text: text,
+                updated_at: Math.floor(Date.now() / 1000),
+            };
+            setReportData((prev) => (prev ? { ...prev, feedback_override: override } : prev));
+            setIsEditingFeedback(false);
+            setActionNotice({ type: 'success', message: 'Integrated Feedback 已更新。' });
+        } catch (err) {
+            console.error('Failed to update feedback override:', err);
+            setActionNotice({
+                type: 'error',
+                message: formatActionError('Update feedback', err, 'Unknown error'),
+            });
+        } finally {
+            setIsSavingFeedback(false);
+        }
+    };
+
+    const handleClearFeedbackOverride = async () => {
+        if (!selectedReportId || !hasFeedbackOverride) {
+            setIsEditingFeedback(false);
+            setFeedbackDraft(baseIntegratedFeedbackText);
+            return;
+        }
+        setIsSavingFeedback(true);
+        setActionNotice(null);
+        try {
+            const res = await fetchWithTimeout(
+                `${API_HOST}/api/reports/${selectedReportId}/feedback-override`,
+                { method: 'DELETE' },
+                15000,
+            );
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const detail = String((payload as { detail?: unknown }).detail || `HTTP ${res.status}`);
+                throw new Error(detail);
+            }
+            setReportData((prev) => (prev ? { ...prev, feedback_override: undefined } : prev));
+            setFeedbackDraft(baseIntegratedFeedbackText);
+            setIsEditingFeedback(false);
+            setActionNotice({ type: 'success', message: '已恢复原始反馈。' });
+        } catch (err) {
+            console.error('Failed to clear feedback override:', err);
+            setActionNotice({
+                type: 'error',
+                message: formatActionError('Reset feedback', err, 'Unknown error'),
+            });
+        } finally {
+            setIsSavingFeedback(false);
+        }
+    };
+
+    const handlePickTemplateZip = () => {
+        templateZipInputRef.current?.click();
+    };
+
+    const handlePickTemplateImages = () => {
+        templateImageInputRef.current?.click();
+    };
+
+    const handlePickSingleTemplateImage = () => {
+        templateSingleImageInputRef.current?.click();
+    };
+
+    const handleImportTemplateImages = async (event: ChangeEvent<HTMLInputElement>) => {
+        const files = Array.from(event.target.files || []);
+        event.target.value = '';
+        if (files.length < 3) {
+            setActionNotice({ type: 'error', message: '请至少选择 3 张图（top/middle/bottom）。' });
+            return;
+        }
+        const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+        if (totalSize > TEMPLATE_ZIP_MAX_MB * 1024 * 1024) {
+            setActionNotice({ type: 'error', message: `图片总大小过大，请控制在 ${TEMPLATE_ZIP_MAX_MB}MB 以内。` });
+            return;
+        }
+
+        const remaining = [...files];
+        const takeByKeywords = (keywords: string[]): File | null => {
+            const idx = remaining.findIndex((file) => {
+                const lower = file.name.toLowerCase();
+                return keywords.some((key) => lower.includes(key));
+            });
+            if (idx < 0) return null;
+            return remaining.splice(idx, 1)[0];
+        };
+
+        const topFile = takeByKeywords(['top', 'header', 'head']) || remaining.shift() || null;
+        const middleFile = takeByKeywords(['middle', 'center', 'body']) || remaining.shift() || null;
+        const bottomFile = takeByKeywords(['bottom', 'footer', 'foot']) || remaining.shift() || null;
+        if (!topFile || !middleFile || !bottomFile) {
+            setActionNotice({ type: 'error', message: '无法识别三段图，请按顺序选择 top/middle/bottom。' });
+            return;
+        }
+
         setActionNotice(null);
         setIsCapturing(true);
-
         try {
-            const { toPng, toBlob } = await import('html-to-image');
-            const dataUrl = await toPng(reportRef.current, {
-                backgroundColor: '#ffffff',
-                cacheBust: true,
-                pixelRatio: 2,
-            });
+            const imported: ImportedTemplateAssets = {
+                name: 'Canva三图模板',
+                topDataUrl: await fileToDataUrl(topFile),
+                middleDataUrl: await fileToDataUrl(middleFile),
+                bottomDataUrl: await fileToDataUrl(bottomFile),
+                topHeightPx: TEMPLATE_DEFAULT_TOP_HEIGHT_PX,
+                bottomHeightPx: TEMPLATE_DEFAULT_BOTTOM_HEIGHT_PX,
+                contentPaddingPx: TEMPLATE_DEFAULT_CONTENT_PADDING_PX,
+            };
+            setImportedTemplate(imported);
+            setCaptureTemplate('imported');
+            setActionNotice({ type: 'success', message: '已一键导入三图模板。' });
+        } catch (err) {
+            setActionNotice({ type: 'error', message: formatActionError('Import template images', err, '图片解析失败') });
+        } finally {
+            setIsCapturing(false);
+        }
+    };
 
-            const fileName = `${reportData.meta.student_name || reportData.meta.student_id}_report.png`;
+    const handleAutoSliceTemplateImage = async (event: ChangeEvent<HTMLInputElement>) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        if (!file.type.startsWith('image/')) {
+            setActionNotice({ type: 'error', message: '请上传图片文件。' });
+            return;
+        }
+        if (file.size > TEMPLATE_ZIP_MAX_MB * 1024 * 1024) {
+            setActionNotice({ type: 'error', message: `图片过大，请控制在 ${TEMPLATE_ZIP_MAX_MB}MB 以内。` });
+            return;
+        }
 
-            if (typeof win.showSaveFilePicker === 'function') {
+        setActionNotice(null);
+        setIsCapturing(true);
+        try {
+            const dataUrl = await fileToDataUrl(file);
+            const image = await loadImageFromDataUrl(dataUrl);
+            const width = Math.max(1, image.naturalWidth || image.width);
+            const height = Math.max(1, image.naturalHeight || image.height);
+            if (height < 240 || width < 240) {
+                throw new Error('图片尺寸过小，建议至少 800x1200。');
+            }
+
+            let topCutPx = Math.round(height * 0.23);
+            let bottomCutPx = Math.round(height * 0.84);
+            try {
+                const cuts = findAutoSliceCuts(image);
+                topCutPx = cuts.topCutPx;
+                bottomCutPx = cuts.bottomCutPx;
+            } catch {
+                topCutPx = clamp(topCutPx, 80, Math.round(height * 0.42));
+                bottomCutPx = clamp(bottomCutPx, topCutPx + 120, height - 80);
+            }
+
+            const topSourceH = topCutPx;
+            const middleSourceH = Math.max(40, bottomCutPx - topCutPx);
+            const bottomSourceH = Math.max(40, height - bottomCutPx);
+
+            const topDataUrl = cropImageToDataUrl(image, 0, 0, width, topSourceH);
+            const middleDataUrl = cropImageToDataUrl(image, 0, topCutPx, width, middleSourceH);
+            const bottomDataUrl = cropImageToDataUrl(image, 0, bottomCutPx, width, bottomSourceH);
+
+            const topHeightPx = Math.max(80, Math.round((topSourceH / width) * EXPORT_A4_WIDTH_PX));
+            const bottomHeightPx = Math.max(80, Math.round((bottomSourceH / width) * EXPORT_A4_WIDTH_PX));
+
+            const imported: ImportedTemplateAssets = {
+                name: `${file.name.replace(/\.[^.]+$/, '') || '单图模板'}-自动切片`,
+                topDataUrl,
+                middleDataUrl,
+                bottomDataUrl,
+                topHeightPx,
+                bottomHeightPx,
+                contentPaddingPx: TEMPLATE_DEFAULT_CONTENT_PADDING_PX,
+            };
+            setImportedTemplate(imported);
+            setCaptureTemplate('imported');
+            setActionNotice({ type: 'success', message: '已自动切成三段并应用模板。' });
+        } catch (err) {
+            setActionNotice({ type: 'error', message: formatActionError('Auto-slice template', err, '自动分切失败') });
+        } finally {
+            setIsCapturing(false);
+        }
+    };
+
+    const handleImportTemplateZip = async (event: ChangeEvent<HTMLInputElement>) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        if (!file.name.toLowerCase().endsWith('.zip')) {
+            setActionNotice({ type: 'error', message: '模板导入仅支持 .zip 文件。' });
+            return;
+        }
+        if (file.size > TEMPLATE_ZIP_MAX_MB * 1024 * 1024) {
+            setActionNotice({ type: 'error', message: `模板包过大，请控制在 ${TEMPLATE_ZIP_MAX_MB}MB 以内。` });
+            return;
+        }
+
+        setActionNotice(null);
+        setIsCapturing(true);
+        try {
+            const zip = await JSZip.loadAsync(file);
+            const manifestEntry = pickZipEntry(zip, ['template.json', 'manifest.json']);
+            let manifest: ImportedTemplateManifest = {};
+            if (manifestEntry) {
                 try {
-                    const blob = await toBlob(reportRef.current, {
-                        backgroundColor: '#ffffff',
-                        pixelRatio: 2,
-                    });
-
-                    if (blob) {
-                        const handle = await win.showSaveFilePicker({
-                            suggestedName: fileName,
-                            types: [{
-                                description: 'PNG Image',
-                                accept: { 'image/png': ['.png'] },
-                            }],
-                        });
-
-                        const writable = await handle.createWritable();
-                        await writable.write(blob);
-                        await writable.close();
-                        return;
-                    }
-                } catch (e: unknown) {
-                    const errorName = e && typeof e === 'object' && 'name' in e
-                        ? String((e as { name?: unknown }).name || '')
-                        : '';
-                    if (errorName === 'AbortError') return;
+                    const raw = await manifestEntry.async('string');
+                    const parsed = JSON.parse(raw) as ImportedTemplateManifest;
+                    if (parsed && typeof parsed === 'object') manifest = parsed;
+                } catch {
+                    manifest = {};
                 }
             }
 
-            const link = document.createElement('a');
-            link.download = fileName;
-            link.href = dataUrl;
-            link.click();
+            const topName = String(manifest.files?.top || 'top.png');
+            const middleName = String(manifest.files?.middle || 'middle.png');
+            const bottomName = String(manifest.files?.bottom || 'bottom.png');
+
+            const topEntry = pickZipEntry(zip, [topName, 'top.png', 'top.jpg', 'top.jpeg', 'top.webp']);
+            const middleEntry = pickZipEntry(zip, [middleName, 'middle.png', 'middle.jpg', 'middle.jpeg', 'middle.webp']);
+            const bottomEntry = pickZipEntry(zip, [bottomName, 'bottom.png', 'bottom.jpg', 'bottom.jpeg', 'bottom.webp']);
+            if (!topEntry || !middleEntry || !bottomEntry) {
+                throw new Error('模板包缺少 top/middle/bottom 三段图片。');
+            }
+
+            const imported: ImportedTemplateAssets = {
+                name: String(manifest.name || file.name.replace(/\.zip$/i, '')).trim() || '导入模板',
+                topDataUrl: await imageDataUrlFromZipEntry(topEntry),
+                middleDataUrl: await imageDataUrlFromZipEntry(middleEntry),
+                bottomDataUrl: await imageDataUrlFromZipEntry(bottomEntry),
+                topHeightPx: Math.max(80, Number(manifest.top_height_px || TEMPLATE_DEFAULT_TOP_HEIGHT_PX)),
+                bottomHeightPx: Math.max(80, Number(manifest.bottom_height_px || TEMPLATE_DEFAULT_BOTTOM_HEIGHT_PX)),
+                contentPaddingPx: Math.max(24, Number(manifest.content_padding_px || TEMPLATE_DEFAULT_CONTENT_PADDING_PX)),
+            };
+            setImportedTemplate(imported);
+            setCaptureTemplate('imported');
+            setActionNotice({ type: 'success', message: `模板导入成功：${imported.name}` });
+        } catch (err) {
+            setActionNotice({ type: 'error', message: formatActionError('Import template', err, '模板包解析失败') });
+        } finally {
+            setIsCapturing(false);
+        }
+    };
+
+    const currentImportedTemplate = captureTemplate === 'imported' ? importedTemplate : null;
+
+    const buildReportImageFileName = useCallback((data: ReportData | null): string => {
+        const name = String(data?.meta?.student_name || data?.meta?.student_id || 'student').trim();
+        const safe = name.replace(/[\\/:*?"<>|]+/g, '_');
+        return `${safe || 'student'}_report.png`;
+    }, []);
+
+    const renderReportImageBlob = useCallback(async (): Promise<Blob> => {
+        if (!reportRef.current) {
+            throw new Error('Report canvas not ready');
+        }
+        const { toBlob } = await import('html-to-image');
+        const templateStyle = getTemplateCaptureStyle(captureTemplate, currentImportedTemplate);
+        const widthPx = EXPORT_A4_WIDTH_PX;
+        const { stage, clonedReport, cleanup } = createDetachedExportStage(reportRef.current, widthPx, templateStyle);
+        try {
+            await waitForNextFrame();
+            await waitForNextFrame();
+
+            const heightPx = Math.ceil(Math.max(clonedReport.scrollHeight, stage.scrollHeight));
+
+            Object.assign(clonedReport.style, {
+                height: `${heightPx}px`,
+                minHeight: `${heightPx}px`,
+                overflow: 'hidden',
+            });
+
+            const blob = await toBlob(clonedReport, {
+                cacheBust: true,
+                skipAutoScale: true,
+                width: widthPx,
+                height: heightPx,
+                pixelRatio: EXPORT_PIXEL_RATIO,
+                backgroundColor: templateStyle.backgroundColor,
+                style: {
+                    width: `${widthPx}px`,
+                    height: `${heightPx}px`,
+                    minHeight: `${heightPx}px`,
+                    boxSizing: 'border-box',
+                    margin: '0',
+                    overflow: 'hidden',
+                },
+            });
+            if (!blob) {
+                throw new Error('Failed to render image blob');
+            }
+            return blob;
+        } finally {
+            cleanup();
+        }
+    }, [captureTemplate, currentImportedTemplate]);
+
+    // 鎴浘鍔熻兘 - 浣跨敤鍙﹀瓨涓哄璇濇
+    const handleCapture = async () => {
+        if (!reportRef.current || !reportData || !selectedReportId) return;
+        setActionNotice(null);
+        setIsCapturing(true);
+        setSingleExportStatus('saving');
+        setBatchExportStatus('idle');
+        setBatchExportSavedCount(0);
+
+        try {
+            const freezePayload = await freezeReportFeedback(selectedReportId);
+            setReportData((prev) => prev ? ({
+                ...prev,
+                feedback_optimization: freezePayload.feedback_optimization ?? {
+                    ...prev.feedback_optimization,
+                    status: 'frozen',
+                    freeze_reason: 'single_export',
+                },
+                feedback_override: freezePayload.feedback_override ?? prev.feedback_override,
+            }) : prev);
+
+            const blob = await renderReportImageBlob();
+            const fileName = buildReportImageFileName(reportData);
+            const image_base64 = await blobToBase64(blob);
+            const res = await fetchWithTimeout(
+                `${API_HOST}/api/report-export/save`,
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                        filename: fileName,
+                        image_base64,
+                    }),
+                },
+                30000,
+            );
+            if (!res.ok) {
+                throw new Error(`Export save failed (${res.status})`);
+            }
+            const payload = await res.json() as {
+                saved_path?: string;
+                file_name?: string;
+                directory?: string;
+            };
+            const savedLabel = payload.saved_path || payload.file_name || payload.directory || fileName;
+            setActionNotice({
+                type: 'success',
+                title: '已保存到后端导出目录',
+                message: `单张导出已完成：${payload.file_name || fileName}`,
+                detail: savedLabel,
+                copyValue: savedLabel,
+                copyLabel: '复制路径',
+            });
+            setSingleExportStatus('saved');
         } catch (err) {
             console.error('Capture failed:', err);
+            setSingleExportStatus('error');
             setActionNotice({ type: 'error', message: formatActionError('Capture', err, 'Unknown error') });
         } finally {
             setIsCapturing(false);
@@ -814,31 +2140,16 @@ export default function ReportBuilder() {
 
         setActionNotice(null);
         setIsCapturing(true);
+        setSingleExportStatus('idle');
+        setBatchExportStatus('saving');
+        setBatchExportSavedCount(0);
         const ids = Array.from(selectedReportIds);
         setBatchProgress({ current: 0, total: ids.length, name: '' });
-        let successCount = 0;
         const errorList: string[] = [];
-
-        let dirHandle: DirectoryHandleLike | null = null;
-        const zip = new JSZip();
+        const exportItems: Array<{ filename: string; image_base64: string }> = [];
 
         try {
-            if (typeof win.showDirectoryPicker === 'function') {
-                try {
-                    dirHandle = await win.showDirectoryPicker({ mode: 'readwrite' });
-                } catch (e: unknown) {
-                    const errorName = e && typeof e === 'object' && 'name' in e
-                        ? String((e as { name?: unknown }).name || '')
-                        : '';
-                    if (errorName === 'AbortError') {
-                        setIsCapturing(false);
-                        return;
-                    }
-                    console.warn('Directory permission unavailable, fallback to ZIP mode.');
-                }
-            }
-
-            const { toBlob } = await import('html-to-image');
+            await freezeBatchFeedback();
 
             for (let i = 0; i < ids.length; i++) {
                 const id = ids[i];
@@ -847,9 +2158,7 @@ export default function ReportBuilder() {
                 setBatchProgress({ current: i + 1, total: ids.length, name: studentName });
 
                 try {
-                    const res = await fetchWithTimeout(`${API_HOST}/api/reports/${id}/data`);
-                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                    const data = await res.json();
+                    const data = await fetchReportDataById(id);
                     setReportData(data);
 
                     await new Promise<void>((resolve) => {
@@ -861,20 +2170,12 @@ export default function ReportBuilder() {
                     });
 
                     if (reportRef.current) {
-                        const fileName = `${data.meta?.student_name || data.meta?.student_id || studentName}_report.png`;
-                        const blob = await toBlob(reportRef.current, { backgroundColor: '#ffffff', pixelRatio: 2 });
-                        if (!blob) throw new Error('Failed to render image blob');
-
-                        if (dirHandle) {
-                            const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
-                            const writable = await fileHandle.createWritable();
-                            await writable.write(blob);
-                            await writable.close();
-                            successCount++;
-                        } else {
-                            zip.file(fileName, blob);
-                            successCount++;
-                        }
+                        const fileName = buildReportImageFileName(data);
+                        const blob = await renderReportImageBlob();
+                        exportItems.push({
+                            filename: fileName,
+                            image_base64: await blobToBase64(blob),
+                        });
 
                         await new Promise((resolve) => setTimeout(resolve, 200));
                     }
@@ -884,34 +2185,85 @@ export default function ReportBuilder() {
                 }
             }
 
-            if (!dirHandle && successCount > 0) {
-                setBatchProgress((prev) => ({ ...prev, name: 'Packing ZIP...' }));
-                const content = await zip.generateAsync({ type: 'blob' });
-                const link = document.createElement('a');
-                link.href = URL.createObjectURL(content);
-                link.download = `reports_batch_${new Date().getTime()}.zip`;
-                link.click();
-            }
+            if (exportItems.length > 0) {
+                let savedCount = 0;
+                let directory = '';
 
-            if (errorList.length === 0) {
-                setActionNotice({
-                    type: 'success',
-                    message: `Generated ${successCount} report image(s).${dirHandle ? ' Saved to selected folder.' : ' ZIP download started.'}`,
-                });
+                for (let start = 0; start < exportItems.length; start += BATCH_EXPORT_REQUEST_CHUNK_SIZE) {
+                    const chunk = exportItems.slice(start, start + BATCH_EXPORT_REQUEST_CHUNK_SIZE);
+                    const chunkEnd = start + chunk.length;
+                    setBatchProgress((prev) => ({
+                        ...prev,
+                        name: `正在保存 ${start + 1}-${chunkEnd} / ${exportItems.length}`,
+                    }));
+                    const res = await fetchWithTimeout(
+                        `${API_HOST}/api/report-export/save-batch`,
+                        {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                            },
+                            body: JSON.stringify({ items: chunk }),
+                        },
+                        60000,
+                    );
+                    if (!res.ok) {
+                        throw new Error(`Batch export save failed (${res.status})`);
+                    }
+                    const payload = await res.json() as {
+                        saved_count?: number;
+                        directory?: string;
+                    };
+                    savedCount += Number(payload.saved_count ?? chunk.length);
+                    if (!directory && payload.directory) {
+                        directory = String(payload.directory);
+                    }
+                }
+
+                setBatchExportSavedCount(savedCount);
+                if (errorList.length === 0) {
+                    setBatchExportStatus('saved');
+                    setActionNotice({
+                        type: 'success',
+                        title: '已保存到后端导出目录',
+                        message: `批量导出已完成，共保存 ${savedCount} 份报告图片。`,
+                        detail: directory || `Saved ${savedCount} report image(s).`,
+                        copyValue: directory || undefined,
+                        copyLabel: directory ? '复制路径' : undefined,
+                    });
+                } else {
+                    setBatchExportStatus('partial');
+                    setActionNotice({
+                        type: 'info',
+                        message: `Saved ${savedCount} report image(s), failed ${errorList.length}. Failed: ${errorList.join(', ')}`,
+                    });
+                }
             } else {
+                setBatchExportStatus('partial');
+                setBatchExportSavedCount(0);
                 setActionNotice({
                     type: 'info',
-                    message: `Done with partial failures: success ${successCount}, failed ${errorList.length}. Failed: ${errorList.join(', ')}`,
+                    message: `Done with partial failures: success 0, failed ${errorList.length}. Failed: ${errorList.join(', ')}`,
                 });
             }
         } catch (err) {
             console.error('Batch generation failed:', err);
+            setBatchExportStatus('error');
+            setBatchExportSavedCount(0);
             setActionNotice({ type: 'error', message: formatActionError('Batch generation', err, 'Unknown error') });
         } finally {
             setIsCapturing(false);
             setBatchProgress({ current: 0, total: 0, name: '' });
         }
     };
+    const singleExportButtonLabel = singleExportStatus === 'saving' ? '导出中...' : singleExportStatus === 'saved' ? '已保存' : singleExportStatus === 'error' ? '导出失败' : '单张导出';
+    const batchExportButtonLabel = batchExportStatus === 'saving'
+        ? `导出中 ${batchProgress.current}/${batchProgress.total}`
+        : batchExportStatus === 'error'
+            ? '导出失败'
+        : batchExportStatus === 'saved' || batchExportStatus === 'partial'
+            ? `已保存 ${batchExportSavedCount} 份`
+            : `批量导出 (${selectedReportIds.size})`;
     const toggleSelectAll = () => {
         if (selectedReportIds.size === reports.length) {
             setSelectedReportIds(new Set());
@@ -934,11 +2286,7 @@ export default function ReportBuilder() {
     const getDisplayTag = (word: ReportData['alignment']['words'][number]): string => {
         const tag = String(word?.tag || '').toLowerCase();
         const score = Number(word?.score ?? 100);
-        const token = normalizeWordToken(String(word?.word || ''));
         if (isAzureSource && tag === 'ok' && Number.isFinite(score) && score < 50) {
-            return 'weak';
-        }
-        if (isAzureSource && tag === 'ok' && token && lowFactorWordSet.has(token)) {
             return 'weak';
         }
         return tag;
@@ -955,26 +2303,105 @@ export default function ReportBuilder() {
 
     return (
         <div className="min-h-screen bg-[#0a0a0a] pt-20">
-            <div className="max-w-7xl mx-auto px-4 pt-8">
-                <div className="rounded-3xl border border-cyan-400/20 bg-cyan-500/10 px-5 py-4 text-cyan-50">
-                    <div className="flex flex-col gap-2 md:flex-row md:items-end md:justify-between">
+            <div className="max-w-[1600px] mx-auto px-4 py-8">
+                <div className="mb-6 rounded-3xl border border-cyan-400/20 bg-cyan-500/10 px-5 py-4 text-cyan-50">
+                    <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
                         <div>
                             <div className="text-[11px] uppercase tracking-[0.28em] text-cyan-200/80">Report Center</div>
                             <h1 className="mt-2 text-3xl font-black text-white">报告中心</h1>
-                            <p className="mt-2 max-w-3xl text-sm text-cyan-100/90">{reportCenterModeDescription}</p>
+                            <p className="mt-2 max-w-3xl text-sm text-cyan-100/90">{reportCenterMode.summary}</p>
                         </div>
-                        <div className="text-sm font-semibold text-cyan-100">当前模式：{reportCenterModeTitle}</div>
+                        <div className="rounded-2xl border border-white/10 bg-black/20 px-4 py-3">
+                            <div className="text-xs font-semibold uppercase tracking-[0.2em] text-cyan-200/70">当前模式</div>
+                            <div className="mt-1 text-lg font-bold text-white">{reportCenterMode.title}</div>
+                            <div className="mt-1 max-w-md text-xs leading-5 text-cyan-100/80">{reportCenterMode.helper}</div>
+                        </div>
                     </div>
                 </div>
-            </div>
-            <div className="max-w-7xl mx-auto px-4 py-8 flex gap-6">
-                {/* 宸︿晶妯″潡閫夋嫨鍣?*/}
-                <div className="w-72 shrink-0 print:hidden">
+
+                <div className="flex gap-6 items-start">
+                {/* 鍙充晶缂栬緫鎶藉眽 */}
+                <div className="order-2 w-80 shrink-0 print:hidden">
                     <div className="bg-[#1e1e24] border border-white/10 rounded-2xl p-5 sticky top-24">
-                        <h2 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
-                            <span className="text-2xl">🧩</span> 可用模块
-                        </h2>
-                        <p className="text-xs text-gray-500 mb-4">点击 + 或拖拽添加模块</p>
+                        <div className="mb-4">
+                            <div className="text-[11px] uppercase tracking-[0.24em] text-cyan-300/80">右侧编辑抽屉</div>
+                            <h2 className="text-lg font-bold text-white mt-2 flex items-center gap-2">
+                                <span className="text-2xl">🧩</span> 当前打印内容
+                            </h2>
+                            <p className="text-xs text-gray-500 mt-1">默认四个模块已勾选。可继续添加、删除或拖拽排序。</p>
+                        </div>
+
+                        <div className="mb-4 rounded-xl border border-white/10 bg-white/5 p-3">
+                            <div className="text-[11px] uppercase tracking-[0.24em] text-gray-400">已选报告</div>
+                            {selectedReportSummary ? (
+                                <div className="mt-2 space-y-1">
+                                    <div className="text-sm font-semibold text-white truncate">{selectedReportSummary.student_name}</div>
+                                    <div className="text-[11px] text-gray-400">
+                                        生成时间：{formatReportTimestamp(selectedReportSummary.id.split('_')[1] || '')}
+                                    </div>
+                                    <div className="text-[11px] text-gray-400">
+                                        报告编号：{selectedReportSummary.id} | 分数：{Math.round(selectedReportSummary.score ?? 0)}
+                                    </div>
+                                </div>
+                            ) : (
+                                <div className="mt-2 text-xs leading-5 text-gray-500">
+                                    未选择报告时可先在批量列表中点击“编辑此份”。
+                                </div>
+                            )}
+                        </div>
+
+                        <div className="mb-4 rounded-xl border border-white/10 bg-white/5 p-3">
+                            <div className="text-[11px] uppercase tracking-[0.24em] text-gray-400">教师评价快捷编辑</div>
+                            {!reportData ? (
+                                <div className="mt-2 text-xs leading-5 text-gray-500">先选中一份报告，再在这里快速查看或修改教师评价。</div>
+                            ) : (
+                                <div className="mt-2 space-y-3">
+                                    {!isEditingFeedback ? (
+                                        <>
+                                            <div className="max-h-24 overflow-y-auto rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-xs leading-5 text-gray-200">
+                                                {activeIntegratedFeedbackText || '暂无反馈。'}
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={handleStartEditFeedback}
+                                                className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-semibold text-white hover:bg-white/10"
+                                            >
+                                                编辑教师评价
+                                            </button>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <textarea
+                                                ref={feedbackEditorRef}
+                                                value={feedbackDraft}
+                                                onChange={(e) => setFeedbackDraft(e.target.value)}
+                                                rows={7}
+                                                className="w-full rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-sm text-gray-100 outline-none focus:border-primary/50"
+                                                placeholder="输入教师评价..."
+                                            />
+                                            <div className="flex gap-2">
+                                                <button
+                                                    type="button"
+                                                    onClick={handleCancelEditFeedback}
+                                                    disabled={isSavingFeedback}
+                                                    className="flex-1 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-semibold text-gray-200 hover:bg-white/10 disabled:opacity-50"
+                                                >
+                                                    取消
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={handleSaveFeedbackOverride}
+                                                    disabled={isSavingFeedback || !feedbackDraft.trim()}
+                                                    className="flex-1 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                                                >
+                                                    {isSavingFeedback ? '保存中...' : '保存评价'}
+                                                </button>
+                                            </div>
+                                        </>
+                                    )}
+                                </div>
+                            )}
+                        </div>
 
                         <div className="space-y-2">
                             {AVAILABLE_MODULES.map(module => {
@@ -1008,69 +2435,189 @@ export default function ReportBuilder() {
                         </div>
 
                         <div className="mt-4 pt-4 border-t border-white/10">
-                            <button onClick={resetToDefault} className="w-full py-2 text-sm text-gray-400 hover:text-white transition-colors">
-                                重置为默认
-                            </button>
+                            <div className="grid grid-cols-1 gap-2">
+                                <button
+                                    onClick={handleCapture}
+                                    disabled={!reportData || isCapturing}
+                                    className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold text-white transition-colors disabled:opacity-50 ${
+                                        singleExportStatus === 'saved'
+                                            ? 'bg-emerald-500 hover:bg-emerald-500'
+                                            : singleExportStatus === 'error'
+                                                ? 'bg-red-500 hover:bg-red-500'
+                                            : 'bg-blue-500 hover:bg-blue-600'
+                                    }`}
+                                >
+                                    {singleExportStatus === 'saved' && <Check className="h-4 w-4" />}
+                                    {singleExportStatus === 'error' && <X className="h-4 w-4" />}
+                                    {singleExportButtonLabel}
+                                </button>
+                                <div className="mt-2 min-h-[20px] text-xs font-medium text-emerald-300/90">
+                                    {singleExportStatus === 'saved'
+                                        ? '已保存到后端输出目录'
+                                        : singleExportStatus === 'error'
+                                            ? '导出失败，请重试'
+                                            : singleExportStatus === 'saving'
+                                                ? exportStatusHint
+                                                : ''}
+                                </div>
+                                <button
+                                    onClick={handlePrint}
+                                    disabled={!reportData}
+                                    className="w-full rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-black hover:bg-primary/90 disabled:opacity-50"
+                                >
+                                    打印当前报告
+                                </button>
+                                <button onClick={resetToDefault} className="w-full py-2 text-sm text-gray-400 hover:text-white transition-colors">
+                                    重置为默认
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </div>
 
                 {/* 鍙充晶鎶ュ憡棰勮 */}
-                <div className="flex-1">
+                <div className="order-1 min-w-0 flex-1">
                     {/* 宸ュ叿鏍?*/}
                     <div className="flex flex-col gap-4 mb-6 print:hidden">
                         {actionNotice && (
-                            <div className={`rounded-xl border px-3 py-2 text-sm ${
+                            <div className={`rounded-xl border px-4 py-3 text-sm ${
                                 actionNotice.type === 'success'
-                                    ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
+                                    ? 'border-emerald-300/40 bg-emerald-500/12 text-emerald-100 shadow-[0_0_0_1px_rgba(52,211,153,0.08)]'
                                     : actionNotice.type === 'info'
                                         ? 'border-cyan-400/30 bg-cyan-500/10 text-cyan-200'
                                         : 'border-red-400/30 bg-red-500/10 text-red-200'
                             }`}>
-                                {actionNotice.message}
+                                <div className="flex flex-wrap items-start justify-between gap-3">
+                                    <div className="min-w-0 flex-1">
+                                        {actionNotice.title && (
+                                            <div className="mb-1 text-xs font-semibold uppercase tracking-[0.18em] text-emerald-300">
+                                                {actionNotice.title}
+                                            </div>
+                                        )}
+                                        <div className="break-words text-sm font-medium">
+                                            {actionNotice.message}
+                                        </div>
+                                        {actionNotice.detail && (
+                                            <div className="mt-2 break-all rounded-lg border border-white/10 bg-black/20 px-3 py-2 font-mono text-[12px] text-white/90">
+                                                {actionNotice.detail}
+                                            </div>
+                                        )}
+                                    </div>
+                                    {actionNotice.copyValue && (
+                                        <button
+                                            type="button"
+                                            onClick={() => void handleCopyNoticeValue()}
+                                            className="rounded-lg border border-emerald-300/30 bg-emerald-400/10 px-3 py-2 text-xs font-semibold text-emerald-100 hover:bg-emerald-400/20"
+                                        >
+                                            {noticeCopyState === 'copied'
+                                                ? '已复制'
+                                                : noticeCopyState === 'failed'
+                                                    ? '复制失败'
+                                                    : (actionNotice.copyLabel || '复制')}
+                                        </button>
+                                    )}
+                                </div>
                             </div>
                         )}
-                        <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-4">
-                                <h1 className="text-2xl font-bold text-white flex items-center gap-3">
-                                    <span className="text-3xl">🧾</span> 报告生成器
-                                </h1>
-                                <select
-                                    value={selectedReportId || ''}
-                                    onChange={(e) => setSelectedReportId(e.target.value || null)}
-                                    className="bg-[#1e1e24] border border-white/10 rounded-lg px-4 py-2 text-sm text-white focus:outline-none focus:border-primary/50"
-                                >
-                                    <option value="">选择学生报告...</option>
-                                    {reports.map(r => (
-                                        <option key={r.id} value={r.id}>
-                                            {r.student_name} ({Math.round(r.score)}分)
-                                        </option>
-                                    ))}
-                                </select>
+                        <div className="rounded-2xl border border-white/10 bg-[#121218] px-4 py-4">
+                            <div className="flex flex-wrap items-end gap-4">
+                                <div className="min-w-[180px]">
+                                    <div className="text-[11px] uppercase tracking-[0.24em] text-emerald-300/80">批量输出</div>
+                                    <h1 className="mt-1 flex items-center gap-3 text-2xl font-bold text-white">
+                                        <span className="text-3xl">🧾</span> 报告中心
+                                    </h1>
+                                    <p className="mt-2 text-xs text-gray-400">{reportCenterMode.title}</p>
+                                </div>
+                                <div className="min-w-[360px] flex-1">
+                                    <div className="mb-1 text-xs font-semibold text-gray-400">选择报告</div>
+                                    <select
+                                        value={selectedReportId || ''}
+                                        onChange={(e) => setSelectedReportId(e.target.value || null)}
+                                        className="w-full bg-[#1e1e24] border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
+                                    >
+                                        <option value="">选择学生报告...</option>
+                                        {reports.map(r => (
+                                            <option key={r.id} value={r.id}>
+                                                {r.student_name} | {formatReportTimestamp(r.id.split('_')[1] || '')} | {Math.round(r.score)}分 | 报告编号 {selectorSubmissionId(r.id)}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                                <div className="w-[200px]">
+                                    <div className="mb-1 text-xs font-semibold text-gray-400">图片模板</div>
+                                    <select
+                                        value={captureTemplate}
+                                        onChange={(e) => {
+                                            const next = e.target.value as CaptureTemplate;
+                                            if (next === 'imported' && !importedTemplate) return;
+                                            setCaptureTemplate(next);
+                                        }}
+                                        className="w-full bg-[#1e1e24] border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
+                                    >
+                                        {(Object.keys(CAPTURE_TEMPLATE_LABEL) as CaptureTemplate[]).map((key) => (
+                                            <option key={key} value={key} disabled={key === 'imported' && !importedTemplate}>
+                                                {CAPTURE_TEMPLATE_LABEL[key]}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
                             </div>
-
-                            <div className="flex gap-2">
+                            <div className="mt-3 flex flex-wrap items-center gap-2">
                                 <button
-                                    onClick={handleCapture}
-                                    disabled={!reportData || isCapturing}
-                                    className="bg-blue-500 text-white px-5 py-2.5 rounded-xl font-bold flex items-center gap-2 hover:bg-blue-600 disabled:opacity-50 transition-all"
+                                    onClick={handlePickTemplateImages}
+                                    type="button"
+                                    className="px-3 py-2 rounded-lg text-xs font-semibold border border-cyan-400/30 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20"
+                                    title="一键导入 Canva 三图（top/middle/bottom）"
                                 >
-                                    {isCapturing && batchProgress.total === 0 ? <Download className="w-4 h-4 animate-spin" /> : <Camera className="w-4 h-4" />}
-                                    保存图片
+                                    一键导入三图
                                 </button>
                                 <button
-                                    onClick={handlePrint}
-                                    disabled={!reportData}
-                                    className="bg-primary text-black px-5 py-2.5 rounded-xl font-bold flex items-center gap-2 hover:bg-primary/90 disabled:opacity-50 transition-all"
+                                    onClick={handlePickSingleTemplateImage}
+                                    type="button"
+                                    className="px-3 py-2 rounded-lg text-xs font-semibold border border-emerald-300/25 bg-emerald-500/8 text-emerald-100 hover:bg-emerald-500/16"
+                                    title="上传一张背景图，自动切成 top/middle/bottom"
                                 >
-                                    <Printer className="w-4 h-4" />
-                                    打印报告
+                                    单图自动切
                                 </button>
+                                <button
+                                    onClick={handlePickTemplateZip}
+                                    type="button"
+                                    className="px-3 py-2 rounded-lg text-xs font-semibold border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
+                                    title="导入 Canva 模板包（zip，含 top/middle/bottom）"
+                                >
+                                    导入模板包
+                                </button>
+                                <input
+                                    ref={templateImageInputRef}
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp"
+                                    multiple
+                                    onChange={handleImportTemplateImages}
+                                    className="hidden"
+                                />
+                                <input
+                                    ref={templateSingleImageInputRef}
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp"
+                                    onChange={handleAutoSliceTemplateImage}
+                                    className="hidden"
+                                />
+                                <input
+                                    ref={templateZipInputRef}
+                                    type="file"
+                                    accept=".zip,application/zip"
+                                    onChange={handleImportTemplateZip}
+                                    className="hidden"
+                                />
                             </div>
                         </div>
 
                         {/* 鎵归噺鎿嶄綔鍖?*/}
                         <div className="bg-[#1e1e24] border border-white/10 rounded-xl p-4">
+                            <div className="mb-3 flex items-center justify-between gap-4">
+                                <div className="text-sm font-semibold text-white">批量输出列表</div>
+                                <div className="text-xs text-gray-500">生成时间 / 报告编号 / 分数</div>
+                            </div>
                             <div className="flex items-center gap-4">
                                 {/* 涓嬫媺閫夋嫨鍣?*/}
                                 <div className="relative flex-1">
@@ -1089,12 +2636,12 @@ export default function ReportBuilder() {
                                     </div>
 
                                     {/* 鍕鹃€夊垪琛?*/}
-                                    <div className="mt-3 max-h-32 overflow-y-auto scrollbar-thin scrollbar-track-gray-800 scrollbar-thumb-gray-600">
-                                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2">
+                                    <div className="mt-3 max-h-52 overflow-y-auto scrollbar-thin scrollbar-track-gray-800 scrollbar-thumb-gray-600">
+                                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
                                             {reports.map(r => (
-                                                <label
+                                                <div
                                                     key={r.id}
-                                                    className={`flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer transition-all ${selectedReportIds.has(r.id)
+                                                    className={`flex items-start gap-2 px-3 py-2 rounded-lg cursor-pointer transition-all ${selectedReportIds.has(r.id)
                                                         ? 'bg-primary/20 border border-primary'
                                                         : 'bg-white/5 border border-transparent hover:bg-white/10'
                                                         }`}
@@ -1105,33 +2652,37 @@ export default function ReportBuilder() {
                                                         onChange={() => toggleReportSelection(r.id)}
                                                         className="w-4 h-4 rounded border-gray-500 text-primary focus:ring-primary focus:ring-offset-0 bg-transparent"
                                                     />
-                                                    <span className={`text-sm truncate ${selectedReportIds.has(r.id) ? 'text-primary' : 'text-gray-300'}`}>
-                                                        {r.student_name}
-                                                    </span>
-                                                </label>
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className={`text-sm truncate ${selectedReportIds.has(r.id) ? 'text-primary' : 'text-gray-200'}`}>
+                                                            {r.student_name}
+                                                        </div>
+                                                        <div className="mt-0.5 text-[11px] text-gray-500">
+                                                            生成时间: {formatReportTimestamp(r.id.split('_')[1] || '')}
+                                                        </div>
+                                                        <div className="text-[11px] text-gray-500">
+                                                            报告编号: {shortSubmissionId(r.id)} | 分数: {Math.round(r.score ?? 0)}
+                                                        </div>
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setSelectedReportId(r.id)}
+                                                        className={`shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                                            selectedReportId === r.id
+                                                                ? 'border-cyan-300/40 bg-cyan-500/10 text-cyan-200'
+                                                                : 'border-white/10 bg-white/5 text-gray-300 hover:bg-white/10'
+                                                        }`}
+                                                    >
+                                                        编辑此份
+                                                    </button>
+                                                </div>
                                             ))}
                                         </div>
                                     </div>
                                 </div>
 
-                                {/* 鎵归噺鐢熸垚鎸夐挳 */}
-                                <button
-                                    onClick={handleBatchGenerate}
-                                    disabled={selectedReportIds.size === 0 || isCapturing}
-                                    className="bg-gradient-to-r from-purple-500 to-pink-500 text-white px-6 py-3 rounded-xl font-bold flex items-center gap-2 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-all whitespace-nowrap"
-                                >
-                                    {isCapturing && batchProgress.total > 0 ? (
-                                        <>
-                                            <Download className="w-4 h-4 animate-spin" />
-                                            {batchProgress.current}/{batchProgress.total}
-                                        </>
-                                    ) : (
-                                        <>
-                                            <Camera className="w-4 h-4" />
-                                            批量生成 ({selectedReportIds.size})
-                                        </>
-                                    )}
-                                </button>
+                                <div className="w-52 rounded-xl border border-dashed border-white/10 bg-white/5 px-4 py-3 text-xs leading-5 text-gray-400">
+                                    选中后可直接批量导出。单份报告的个性化修改与单张导出都放在右侧编辑抽屉。
+                                </div>
                             </div>
 
                             {/* 杩涘害鏉?*/}
@@ -1150,6 +2701,43 @@ export default function ReportBuilder() {
                                 </div>
                             )}
                         </div>
+
+                        {selectedReportIds.size > 0 && (
+                            <div className="rounded-2xl border border-fuchsia-400/20 bg-[#17171c]/95 px-4 py-3 shadow-2xl">
+                                <div className="flex items-center justify-between gap-4">
+                                    <div>
+                                        <div className="text-[11px] uppercase tracking-[0.24em] text-fuchsia-300/80">批量操作条</div>
+                                        <div className="mt-1 text-sm font-semibold text-white">已选 {selectedReportIds.size} 份，选中后可直接批量导出。</div>
+                                    </div>
+                                    <button
+                                        onClick={handleBatchGenerate}
+                                        disabled={selectedReportIds.size === 0 || isCapturing}
+                                        className={`inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r px-5 py-2.5 text-sm font-bold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 ${
+                                            batchExportStatus === 'saved' || batchExportStatus === 'partial'
+                                                ? 'from-emerald-500 to-green-500'
+                                                : batchExportStatus === 'error'
+                                                    ? 'from-red-500 to-rose-500'
+                                                : 'from-purple-500 to-pink-500'
+                                        }`}
+                                    >
+                                        {(batchExportStatus === 'saved' || batchExportStatus === 'partial') && <Check className="h-4 w-4" />}
+                                        {batchExportStatus === 'error' && <X className="h-4 w-4" />}
+                                        {batchExportButtonLabel}
+                                    </button>
+                                </div>
+                                <div className="mt-2 min-h-[20px] text-xs font-medium text-emerald-300/90">
+                                    {batchExportStatus === 'saved'
+                                        ? <>已保存到后端输出目录，共 {batchExportSavedCount} 份</>
+                                        : batchExportStatus === 'partial'
+                                            ? <>已保存到后端输出目录，共 {batchExportSavedCount} 份</>
+                                            : batchExportStatus === 'error'
+                                                ? '导出失败，请重试'
+                                                : batchExportStatus === 'saving'
+                                                    ? exportStatusHint
+                                                    : ''}
+                                </div>
+                            </div>
+                        )}
                     </div>
 
                     {/* A4 棰勮鍖?*/}
@@ -1157,18 +2745,61 @@ export default function ReportBuilder() {
                         ref={reportRef}
                         onDragOver={handleDragOver}
                         onDrop={handleDrop}
-                        className={`report-print-root bg-white rounded-lg shadow-2xl mx-auto print:shadow-none print:rounded-none
+                        className={`report-print-root capture-template-${captureTemplate} rounded-lg shadow-2xl mx-auto print:shadow-none print:rounded-none
                             ${draggedModule ? 'ring-2 ring-primary ring-dashed' : ''}`}
-                        style={{ width: '210mm', minHeight: '297mm', padding: '12mm' }}
+                        style={{
+                            width: '210mm',
+                            minHeight: '297mm',
+                            padding: currentImportedTemplate ? '0' : '12mm',
+                        }}
                     >
-                        {!reportData ? (
-                            <div className="h-full flex flex-col items-center justify-center text-gray-400 py-32">
-                                <Eye className="w-16 h-16 mb-4 opacity-30" />
-                                <p className="text-lg font-medium">请选择一个学生报告</p>
-                                <p className="text-sm text-gray-500 mt-1">拖拽左侧模块自定义报告内容</p>
+                        {currentImportedTemplate && (
+                            <div className="report-template-bg" aria-hidden>
+                                <div
+                                    style={{
+                                        height: `${currentImportedTemplate.topHeightPx}px`,
+                                        backgroundImage: `url(${currentImportedTemplate.topDataUrl})`,
+                                        backgroundRepeat: 'no-repeat',
+                                        backgroundSize: '100% 100%',
+                                        backgroundPosition: 'top center',
+                                    }}
+                                />
+                                <div
+                                    style={{
+                                        flex: 1,
+                                        minHeight: '20px',
+                                        backgroundImage: `url(${currentImportedTemplate.middleDataUrl})`,
+                                        backgroundRepeat: 'repeat-y',
+                                        backgroundSize: '100% auto',
+                                        backgroundPosition: 'top center',
+                                    }}
+                                />
+                                <div
+                                    style={{
+                                        height: `${currentImportedTemplate.bottomHeightPx}px`,
+                                        backgroundImage: `url(${currentImportedTemplate.bottomDataUrl})`,
+                                        backgroundRepeat: 'no-repeat',
+                                        backgroundSize: '100% 100%',
+                                        backgroundPosition: 'bottom center',
+                                    }}
+                                />
                             </div>
-                        ) : (
-                            <div className="text-gray-800 space-y-4">
+                        )}
+
+                        <div
+                            className={`report-content-surface ${captureTemplate === 'classic' ? '' : 'report-content-surface-themed'} ${currentImportedTemplate ? 'report-content-surface-imported' : ''}`}
+                            style={currentImportedTemplate
+                                ? { padding: `${currentImportedTemplate.contentPaddingPx}px` }
+                                : undefined}
+                        >
+                            {!reportData ? (
+                                <div className="h-full flex flex-col items-center justify-center text-gray-400 py-32">
+                                    <Eye className="w-16 h-16 mb-4 opacity-30" />
+                                    <p className="text-lg font-medium">请选择一个学生报告</p>
+                                    <p className="text-sm text-gray-500 mt-1">未选择报告时可先在批量列表中点击“编辑此份”。</p>
+                                </div>
+                            ) : (
+                                <div className="text-gray-800 space-y-4">
                                 {/* 鎶ュ憡澶撮儴 */}
                                 <div className="report-header text-center pb-3 border-b-2 border-gray-200">
                                     <h1 className="text-xl font-bold text-gray-900">英语朗读评测报告</h1>
@@ -1209,7 +2840,7 @@ export default function ReportBuilder() {
                                                                 strokeLinecap="round"
                                                             />
                                                         </svg>
-                                                        <div className="absolute inset-0 flex items-center justify-center">
+                                                        <div className="absolute inset-0 flex flex-col items-center justify-center">
                                                             <span
                                                                 className={`${scoreViewMode === 'grade' ? 'text-lg' : 'text-xl'} font-bold`}
                                                                 style={{ color: getGradeInfo(reportData.scores.overall_100, gradeThresholds).color }}
@@ -1218,14 +2849,15 @@ export default function ReportBuilder() {
                                                                     ? getGradeInfo(reportData.scores.overall_100, gradeThresholds).label
                                                                     : Math.round(reportData.scores.overall_100)}
                                                             </span>
+                                                            <div className="text-xs text-gray-500 mt-0.5">综合评价</div>
                                                         </div>
                                                     </div>
                                                     <div className="grid grid-cols-2 gap-2 flex-1">
                                                         {[
                                                             { label: '发音', score: reportData.scores.pronunciation_100, color: '#3B82F6' },
                                                             { label: '语调', score: reportData.scores.intonation_100, color: '#22C55E' },
-                                                            { label: 'Fluency', score: reportData.scores.fluency_100, color: '#F59E0B' },
-                                                            { label: 'Completeness', score: completenessDisplayScore, color: '#A855F7' },
+                                                            { label: '流利度', score: reportData.scores.fluency_100, color: '#F59E0B' },
+                                                            { label: '完整度', score: completenessDisplayScore, color: '#A855F7' },
                                                         ].map(item => (
                                                             <div key={item.label} className="p-2 border rounded text-center" style={{ borderColor: item.color + '40' }}>
                                                                 <div
@@ -1271,26 +2903,29 @@ export default function ReportBuilder() {
                                                 <h3 className="text-base font-bold mb-2">🎯 核心发音诊断</h3>
                                                 {reportData.analysis.weak_words?.length > 0 ? (
                                                     <div className="space-y-2">
-                                                        <div className="text-sm text-gray-600">需重点练习的单词:</div>
-                                                        <div className="flex flex-wrap gap-2">
-                                                            {reportData.analysis.weak_words.slice(0, 8).map((word, idx) => (
-                                                                <span key={idx} className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-sm font-medium">
-                                                                    {word}
-                                                                </span>
+                                                        <div className="text-sm text-gray-600">建议重点练习的单词：</div>
+                                                        <div className="mt-1 space-y-1.5">
+                                                            {focusWordPhonemePairs.map((item, idx) => (
+                                                                <div key={`${item.word}-${idx}`} className="rounded-md border border-yellow-200 bg-yellow-50 px-3 py-2">
+                                                                    <div className="flex flex-wrap items-center gap-2">
+                                                                        <span className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-sm font-medium">
+                                                                            {item.word}
+                                                                        </span>
+                                                                        {item.phonemes.length > 0 ? (
+                                                                            item.phonemes.map((phoneme) => (
+                                                                                <span key={`${item.word}-${phoneme}`} className="bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded text-sm">
+                                                                                    /{phoneme}/
+                                                                                </span>
+                                                                            ))
+                                                                        ) : (
+                                                                            <span className="text-xs text-gray-500">
+                                                                                建议结合整词多听多读，关注发音细节。
+                                                                            </span>
+                                                                        )}
+                                                                    </div>
+                                                                </div>
                                                             ))}
                                                         </div>
-                                                        {reportData.analysis.weak_phonemes?.length > 0 && (
-                                                            <div className="mt-2">
-                                                                <div className="text-sm text-gray-600">弱读音素:</div>
-                                                                <div className="flex gap-2 mt-1">
-                                                                    {reportData.analysis.weak_phonemes.map((ph, idx) => (
-                                                                        <span key={idx} className="bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded text-sm">
-                                                                            /{ph}/
-                                                                        </span>
-                                                                    ))}
-                                                                </div>
-                                                            </div>
-                                                        )}
                                                     </div>
                                                 ) : (
                                                     <div className="text-green-600 text-sm">发音整体良好。</div>
@@ -1300,28 +2935,192 @@ export default function ReportBuilder() {
 
                                         {/* 缁煎悎鍙嶉 */}
                                         {moduleId === 'ai_feedback' && reportData.engine_raw?.integrated_feedback && (
-                                            <div className="border border-gray-200 rounded-lg p-4">
-                                                <h3 className="text-base font-bold mb-2 flex items-center gap-2">
-                                                    <span>👩‍🏫 综合反馈</span>
-                                                    {feedbackSourceTag && (
-                                                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-gray-300 text-gray-600 uppercase">
-                                                            {feedbackSourceTag}
-                                                        </span>
-                                                    )}
-                                                </h3>
-                                                <div className="text-sm text-gray-700 mb-2">
-                                                    {reportData.engine_raw.integrated_feedback.overall_comment}
+                                                <div className="border border-gray-200 rounded-lg p-4">
+                                                    <div className="mb-2 flex flex-wrap items-start justify-between gap-2 export-hidden">
+                                                        <h3 className="text-base font-bold flex items-center gap-2">
+                                                            <span>👩‍🏫 综合反馈</span>
+                                                        {feedbackSourceTag && (
+                                                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-gray-300 text-gray-600 uppercase">
+                                                                {feedbackSourceTag}
+                                                            </span>
+                                                        )}
+                                                        {hasFeedbackOverride && (
+                                                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-emerald-200 text-emerald-700 bg-emerald-50">
+                                                                edited
+                                                            </span>
+                                                        )}
+                                                    </h3>
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        {!isEditingFeedback ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={handleStartEditFeedback}
+                                                                className="px-2.5 py-1 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50"
+                                                            >
+                                                                编辑
+                                                            </button>
+                                                        ) : (
+                                                            <>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={handleClearFeedbackOverride}
+                                                                    disabled={isSavingFeedback || !hasFeedbackOverride}
+                                                                    className="px-2.5 py-1 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                                                                >
+                                                                    恢复原始
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={handleCancelEditFeedback}
+                                                                    disabled={isSavingFeedback}
+                                                                    className="px-2.5 py-1 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                                                                >
+                                                                    取消
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={handleSaveFeedbackOverride}
+                                                                    disabled={isSavingFeedback || !feedbackDraft.trim()}
+                                                                    className="px-3 py-1 rounded-md bg-blue-600 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                                                                >
+                                                                    {isSavingFeedback ? '更新中...' : '完成更新'}
+                                                                </button>
+                                                            </>
+                                                        )}
+                                                    </div>
                                                 </div>
-                                                {reportData.engine_raw.integrated_feedback.specific_suggestions?.length > 0 && (
-                                                    <ul className="text-sm text-gray-600 space-y-1 mb-2">
-                                                        {reportData.engine_raw.integrated_feedback.specific_suggestions.slice(0, 2).map((s, i) => (
-                                                            <li key={i}>• {s}</li>
-                                                        ))}
-                                                    </ul>
+                                                {feedbackStatusHint && (
+                                                    <div
+                                                        className={`mb-2 text-[11px] export-hidden ${
+                                                            feedbackStatusHint.tone === 'warning'
+                                                                ? 'text-amber-700'
+                                                                : 'text-gray-500'
+                                                        }`}
+                                                    >
+                                                        {feedbackStatusHint.text}
+                                                    </div>
                                                 )}
-                                                {reportData.engine_raw.integrated_feedback.fun_challenge && (
-                                                    <div className="mt-2 p-2 bg-purple-50 rounded text-sm text-purple-700">
-                                                        {reportData.engine_raw.integrated_feedback.fun_challenge}
+                                                {hasFeedbackOverride && feedbackOverrideUpdatedAt > 0 && (
+                                                    <div className="mb-2 text-[11px] text-emerald-700 export-hidden">
+                                                        已更新：{new Date(feedbackOverrideUpdatedAt * 1000).toLocaleString()}
+                                                    </div>
+                                                )}
+                                                <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-gray-400">
+                                                    教师评价
+                                                </div>
+                                                {!isEditingFeedback ? (
+                                                    <div data-export-feedback-content className="text-sm text-gray-700 whitespace-pre-line">
+                                                        {activeIntegratedFeedbackText || '暂无反馈。'}
+                                                    </div>
+                                                ) : (
+                                                    <div className="space-y-2">
+                                                        <textarea
+                                                            ref={feedbackEditorRef}
+                                                            value={feedbackDraft}
+                                                            onChange={(e) => setFeedbackDraft(e.target.value)}
+                                                            className="w-full min-h-[130px] rounded-lg border border-gray-300 px-3 py-2 text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-300"
+                                                            placeholder="编辑综合反馈..."
+                                                        />
+                                                        <div className="text-[11px] text-gray-500">
+                                                            绿=表扬，红=问题，橙=建议，蓝=鼓励
+                                                        </div>
+                                                        <div className="space-y-2">
+                                                            <div className="text-xs font-semibold text-gray-700">AI预选建议</div>
+                                                            <div className="flex flex-wrap gap-2">
+                                                                {aiFeedbackSuggestions.map((item) => (
+                                                                    <button
+                                                                        key={`ai_${item.id}`}
+                                                                        type="button"
+                                                                        onClick={() => insertFeedbackPhrase(item)}
+                                                                        className={`px-2.5 py-1 rounded-full border text-xs font-medium ${FEEDBACK_PHRASE_CHIP_CLASS[item.category]}`}
+                                                                        title={item.text}
+                                                                    >
+                                                                        <span className="font-semibold mr-1">[{FEEDBACK_PHRASE_CATEGORY_LABEL[item.category]}]</span>
+                                                                        {item.label}
+                                                                    </button>
+                                                                ))}
+                                                            </div>
+                                                            <div className="text-[11px] text-gray-500">点击标签后会插入对应完整句子。</div>
+                                                        </div>
+                                                        <div className="space-y-2">
+                                                            <div className="text-xs font-semibold text-gray-700">教师词库建议</div>
+                                                            {teacherPhraseSuggestions.length > 0 ? (
+                                                                <div className="flex flex-wrap gap-2">
+                                                                    {teacherPhraseSuggestions.map((item) => (
+                                                                        <div
+                                                                            key={`bank_${item.id}`}
+                                                                            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium ${FEEDBACK_PHRASE_CHIP_CLASS[item.category]}`}
+                                                                            title={item.text}
+                                                                        >
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => insertFeedbackPhrase(item)}
+                                                                                className="min-w-0 text-left"
+                                                                            >
+                                                                                <span className="font-semibold mr-1">[{FEEDBACK_PHRASE_CATEGORY_LABEL[item.category]}]</span>
+                                                                                {item.text}
+                                                                            </button>
+                                                                            {!item.builtin && (
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={(e) => {
+                                                                                        e.preventDefault();
+                                                                                        e.stopPropagation();
+                                                                                        void handleDeleteTeacherPhrase(item.id);
+                                                                                    }}
+                                                                                    disabled={isDeletingTeacherPhraseId === item.id}
+                                                                                    className="rounded-full border border-black/10 px-1.5 py-0.5 text-[10px] font-semibold text-gray-600 hover:bg-white/70 disabled:opacity-50"
+                                                                                    title="删除该教师短语"
+                                                                                >
+                                                                                    {isDeletingTeacherPhraseId === item.id ? '...' : '删'}
+                                                                                </button>
+                                                                            )}
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            ) : (
+                                                                <div className="text-[11px] text-gray-500">词库暂无独立建议，可在下方新增。</div>
+                                                            )}
+                                                        </div>
+                                                        <div className="flex flex-wrap items-center gap-2">
+                                                            <select
+                                                                value={newTeacherPhraseCategory}
+                                                                onChange={(e) => setNewTeacherPhraseCategory(normalizeFeedbackPhraseCategory(e.target.value))}
+                                                                className="h-8 rounded-md border border-gray-300 px-2 text-xs text-gray-700 bg-white"
+                                                            >
+                                                                <option value="praise">表扬</option>
+                                                                <option value="issue">问题</option>
+                                                                <option value="advice">建议</option>
+                                                                <option value="encourage">鼓励</option>
+                                                            </select>
+                                                            <input
+                                                                type="text"
+                                                                value={newTeacherPhraseText}
+                                                                onChange={(e) => setNewTeacherPhraseText(e.target.value)}
+                                                                onKeyDown={(e) => {
+                                                                    if (e.key === 'Enter') {
+                                                                        e.preventDefault();
+                                                                        if (!isAddingTeacherPhrase) void handleAddTeacherPhrase();
+                                                                    }
+                                                                }}
+                                                                placeholder="新增常用语，回车或点“加入词库”"
+                                                                className="h-8 min-w-[260px] flex-1 rounded-md border border-gray-300 px-2 text-xs text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-200"
+                                                            />
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => void handleAddTeacherPhrase()}
+                                                                disabled={isAddingTeacherPhrase || !newTeacherPhraseText.trim()}
+                                                                className="h-8 px-3 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                                                            >
+                                                                {isAddingTeacherPhrase ? '加入中...' : '加入词库'}
+                                                            </button>
+                                                            {isLoadingTeacherPhrases && (
+                                                                <span className="text-[11px] text-gray-500">词库加载中...</span>
+                                                            )}
+                                                        </div>
+                                                        <div className="text-xs text-gray-500">
+                                                            点击短语可插入到光标位置，然后点“完成更新”保存。
+                                                        </div>
                                                     </div>
                                                 )}
                                             </div>
@@ -1473,26 +3272,29 @@ export default function ReportBuilder() {
                                                     {/* 澶撮儴 */}
                                                     <div className="flex items-center justify-between mb-4">
                                                         <h3 className="text-base font-bold flex items-center gap-2">
-                                                            🗣️ 语调分析
+                                                            🗣️ 重弱与节奏提示
                                                             <span className="text-2xl font-bold text-purple-500">{formatScoreCompact(intonationScore)}%</span>
                                                         </h3>
                                                         <div className="flex gap-4 text-xs text-gray-600">
                                                             <span className="flex items-center gap-1">
-                                                                <span className="w-3 h-3 rounded-full bg-green-500"></span> Correct stress
+                                                                <span className="w-3 h-3 rounded-full bg-green-500"></span> 绿色：自然
                                                             </span>
                                                             <span className="flex items-center gap-1">
-                                                                <span className="w-3 h-3 rounded-full bg-red-500"></span> Incorrect stress
+                                                                <span className="w-3 h-3 rounded-full bg-red-500"></span> 红色：需调整
                                                             </span>
                                                             <span className="flex items-center gap-1">
-                                                                <span className="w-2 h-2 rounded-full bg-gray-400"></span> Unstressed
+                                                                <span className="w-2 h-2 rounded-full bg-gray-400"></span> 灰色：轻读
                                                             </span>
                                                         </div>
+                                                    </div>
+                                                    <div className="mb-3 text-[11px] text-gray-500">
+                                                        大球表示相对更突出，小球表示相对更轻。红色表示该处的重弱处理还可调整。
                                                     </div>
                                                     {intonation?.best_sentence ? (
                                                         <div className="space-y-4">
                                                             {/* 鏈€浣冲彞瀛?*/}
                                                             <div className="bg-green-50 rounded-lg p-3">
-                                                                <div className="text-xs text-green-600 font-medium mb-2">✅ 最佳句子（重读准确率 {intonation.best_sentence.stress_accuracy.toFixed(0)}%）</div>
+                                                                <div className="text-xs text-green-600 font-medium mb-2">✅ 节奏自然的一句</div>
                                                                 {renderBouncingBalls(intonation.best_sentence.words)}
                                                                 <div className="text-xs text-gray-500 mt-2">{intonation.best_sentence.tip}</div>
                                                             </div>
@@ -1500,10 +3302,7 @@ export default function ReportBuilder() {
                                                             {/* 闇€鏀硅繘鍙ュ瓙 */}
                                                             {intonation.problem_sentences?.slice(0, 2).map((ps, idx) => (
                                                                 <div key={idx} className="bg-yellow-50 rounded-lg p-3">
-                                                                    <div className="flex items-center justify-between mb-2">
-                                                                        <span className="text-xs text-yellow-600 font-medium">需改进</span>
-                                                                        <span className="text-xs text-gray-500">准确率 {ps.stress_accuracy.toFixed(0)}%</span>
-                                                                    </div>
+                                                                    <div className="text-xs text-yellow-700 font-medium mb-2">🔧 最值得调整的一句</div>
                                                                     {renderBouncingBalls(ps.words)}
                                                                     <div className="text-xs text-orange-600 mt-2">{ps.tip}</div>
                                                                 </div>
@@ -1585,16 +3384,83 @@ export default function ReportBuilder() {
                                     </div>
                                 )}
 
-                                <div className="report-footer text-center text-xs text-gray-400 pt-3 border-t border-gray-200">
-                                    Generated by SpeechMaster © 2026
+                                    <div className="report-footer text-center text-xs text-gray-400 pt-3 border-t border-gray-200">
+                                        Designed by Leo © 2026
+                                    </div>
                                 </div>
-                            </div>
-                        )}
+                            )}
+                        </div>
                     </div>
+                </div>
                 </div>
             </div>
 
             <style>{`
+                .report-print-root {
+                    background: #ffffff;
+                    position: relative;
+                    overflow: hidden;
+                }
+                .report-content-surface {
+                    min-height: calc(297mm - 24mm);
+                    position: relative;
+                    z-index: 1;
+                }
+                .report-template-bg {
+                    position: absolute;
+                    inset: 0;
+                    display: flex;
+                    flex-direction: column;
+                    pointer-events: none;
+                    z-index: 0;
+                }
+                .report-print-root.capture-template-aurora {
+                    background:
+                        radial-gradient(90% 80% at 12% 8%, rgba(56, 189, 248, 0.2), transparent 60%),
+                        radial-gradient(90% 80% at 92% 10%, rgba(251, 113, 133, 0.16), transparent 58%),
+                        linear-gradient(160deg, #f8fbff 0%, #eef4ff 100%);
+                    padding: 14mm !important;
+                }
+                .report-print-root.capture-template-card {
+                    background: linear-gradient(160deg, #f7f9fc 0%, #edf2f8 100%);
+                    padding: 13mm !important;
+                }
+                .report-print-root.capture-template-mint {
+                    background:
+                        radial-gradient(95% 85% at 10% 8%, rgba(45, 212, 191, 0.2), transparent 62%),
+                        radial-gradient(85% 78% at 92% 12%, rgba(16, 185, 129, 0.16), transparent 60%),
+                        linear-gradient(170deg, #f4fffb 0%, #edf8f5 100%);
+                    padding: 13mm !important;
+                }
+                .report-print-root.capture-template-sunset {
+                    background:
+                        radial-gradient(88% 82% at 14% 10%, rgba(251, 146, 60, 0.18), transparent 60%),
+                        radial-gradient(90% 84% at 90% 12%, rgba(234, 179, 8, 0.18), transparent 62%),
+                        linear-gradient(165deg, #fff9f1 0%, #fff1de 100%);
+                    padding: 13mm !important;
+                }
+                .report-print-root.capture-template-ink {
+                    background:
+                        radial-gradient(90% 80% at 12% 9%, rgba(37, 99, 235, 0.16), transparent 62%),
+                        radial-gradient(88% 76% at 90% 11%, rgba(30, 64, 175, 0.18), transparent 60%),
+                        linear-gradient(160deg, #f6f9ff 0%, #eaf1ff 100%);
+                    padding: 13mm !important;
+                }
+                .report-content-surface.report-content-surface-themed {
+                    background: rgba(255, 255, 255, 0.97);
+                    border: 1px solid #e5e7eb;
+                    border-radius: 14px;
+                    padding: 9mm;
+                    box-shadow: 0 14px 30px rgba(15, 23, 42, 0.08);
+                }
+                .report-content-surface.report-content-surface-imported {
+                    background: transparent;
+                    border: none;
+                    border-radius: 0;
+                    box-shadow: none;
+                    min-height: 100%;
+                }
+
                 @media print {
                     @page { size: A4; margin: 8mm; }
                     html, body { width: 210mm; }
@@ -1611,10 +3477,24 @@ export default function ReportBuilder() {
                     .report-print-root {
                         width: auto !important;
                         min-height: auto !important;
+                        background: white !important;
                         padding: 0 !important;
                         margin: 0 !important;
                         box-shadow: none !important;
                         border-radius: 0 !important;
+                    }
+                    .report-content-surface {
+                        min-height: auto !important;
+                    }
+                    .report-template-bg {
+                        display: none !important;
+                    }
+                    .report-content-surface.report-content-surface-themed {
+                        background: transparent !important;
+                        border: none !important;
+                        border-radius: 0 !important;
+                        box-shadow: none !important;
+                        padding: 0 !important;
                     }
                     .report-print-root .space-y-4 > :not([hidden]) ~ :not([hidden]) {
                         margin-top: 3mm !important;
@@ -1762,6 +3642,8 @@ export default function ReportBuilder() {
         </div>
     );
 }
+
+
 
 
 
