@@ -57,6 +57,7 @@ fallback:
 
 # HTML 閹躲儱鎲￠柊宥囩枂
 report:
+  export_output_dir: ""
   colors:
     ok: "#111111"             # 閺嬩椒绗撴稉姘剁拨閼?
     weak: "#FF8C00"           # 闁辨帞娲伴惃鍕煻閼?

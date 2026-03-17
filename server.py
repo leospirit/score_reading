@@ -2,6 +2,7 @@ import os
 import sys
 import logging
 import json
+import base64
 import threading
 import re
 import time
@@ -25,7 +26,16 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from src.analysis.llm_advisor import get_llm_advisor
 from src.config import config, load_config
+from src.feedback_optimization import (
+    apply_feedback_optimization_result,
+    begin_feedback_optimization,
+    build_feedback_optimization_state,
+    freeze_feedback_optimization,
+    hydrate_scoring_result_for_feedback,
+    mark_feedback_optimization_pending,
+)
 
 # Set up logging
 logging.basicConfig(level=logging.INFO)
@@ -37,9 +47,12 @@ load_config()
 app = FastAPI(title="Score Reading API")
 ADMIN_API_TOKEN = str(os.getenv("ADMIN_API_TOKEN", "") or "").strip()
 ADMIN_TOKEN_HEADER = "x-admin-token"
+PROJECT_ROOT = Path(__file__).resolve().parent
 
 PLAYBOOK_PATH = Path(__file__).parent / "score_reading" / "advice" / "western_pronunciation_playbook.md"
 PLAYBOOK_LOCK = threading.Lock()
+FEEDBACK_OPTIMIZATION_LOCK = threading.Lock()
+FEEDBACK_OPTIMIZATION_INFLIGHT: set[str] = set()
 
 def _load_cors_origins() -> list[str]:
     """
@@ -103,6 +116,38 @@ class ReportDisplayConfig(BaseModel):
     score_view_mode: Optional[str] = None
     grade_thresholds: Optional[GradeThresholdConfig] = None
 
+class FeedbackOverrideRequest(BaseModel):
+    integrated_feedback_text: str
+    updated_by: Optional[str] = None
+
+
+class FeedbackFreezeBatchRequest(BaseModel):
+    submission_ids: Optional[list[str]] = None
+    reason: Optional[str] = None
+
+
+class ReportExportSaveRequest(BaseModel):
+    filename: str
+    image_base64: str
+
+
+class ReportExportBatchSaveItem(BaseModel):
+    filename: str
+    image_base64: str
+
+
+class ReportExportBatchSaveRequest(BaseModel):
+    items: list[ReportExportBatchSaveItem]
+
+
+class TeacherPhraseCreateRequest(BaseModel):
+    text: str
+    category: Optional[str] = None
+
+class TeacherPhraseUseRequest(BaseModel):
+    phrase_id: str
+
+
 class ScriptReferenceRequest(BaseModel):
     text: str
     wait: bool = False
@@ -165,6 +210,9 @@ WORD_CLIP_JOBS: Dict[str, Dict[str, Any]] = {}
 WORD_CLIP_LOCK = threading.Lock()
 WORD_CLIP_WORKER_SEMAPHORE = threading.Semaphore(1)
 WORD_CLIP_PO_TOKEN_PATH = Path("data/yt_po_tokens.json")
+TEACHER_PHRASE_BANK_PATH = Path("data/teacher_phrase_bank.json")
+TEACHER_PHRASE_BANK_LOCK = threading.Lock()
+TEACHER_PHRASE_CATEGORIES = {"praise", "issue", "advice", "encourage"}
 PRON_FOCUS_CACHE_LOCK = threading.Lock()
 PRON_FOCUS_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
 PRON_FOCUS_CACHE_TTL_SECONDS = 45.0
@@ -179,6 +227,50 @@ def _read_float_env(name: str, default: float) -> float:
     except Exception:
         logger.warning("Invalid %s=%r; fallback to %s", name, raw, default)
         return float(default)
+
+
+def _resolve_report_export_dir() -> Path:
+    load_config()
+    raw = str(config.get("report.export_output_dir", "") or "").strip()
+    if raw:
+        export_dir = Path(raw).expanduser()
+        if not export_dir.is_absolute():
+            export_dir = PROJECT_ROOT / export_dir
+    else:
+        export_dir = PROJECT_ROOT / "data" / "out"
+    return export_dir.resolve()
+
+
+def _sanitize_export_filename(filename: str) -> str:
+    name = str(filename or "").strip()
+    name = re.sub(r"[\\/]+", "_", name)
+    name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name)
+    name = name.strip(" .")
+    if not name:
+        name = "report.png"
+    if not name.lower().endswith(".png"):
+        name = f"{name}.png"
+    return name
+
+
+def _decode_report_export_image(image_base64: str) -> bytes:
+    try:
+        payload = base64.b64decode(str(image_base64 or ""), validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid image payload") from exc
+    if not payload:
+        raise HTTPException(status_code=400, detail="Image payload is empty")
+    return payload
+
+
+def _save_report_export_file(filename: str, image_base64: str) -> Path:
+    export_dir = _resolve_report_export_dir()
+    export_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = _sanitize_export_filename(filename)
+    output_path = export_dir / safe_name
+    output_path.write_bytes(_decode_report_export_image(image_base64))
+    return output_path.resolve()
+
 
 
 WORK_TMP_RETENTION_HOURS = max(0.0, _read_float_env("WORK_TMP_RETENTION_HOURS", 24.0))
@@ -334,6 +426,155 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
                 tmp_path.unlink()
             except Exception:
                 pass
+
+def _as_non_negative_int(raw: Any, default: int = 0) -> int:
+    try:
+        value = int(float(raw))
+    except Exception:
+        value = int(default)
+    return value if value >= 0 else int(default)
+
+
+def _normalize_teacher_phrase_category(raw: Any) -> str:
+    category = str(raw or "").strip().lower()
+    return category if category in TEACHER_PHRASE_CATEGORIES else "praise"
+
+
+def _normalize_teacher_phrase_text(raw: Any) -> str:
+    text = re.sub(r"\s+", " ", str(raw or "").strip())
+    return text
+
+
+def _default_teacher_phrase_items(now_ts: int) -> list[Dict[str, Any]]:
+    defaults = [
+        {"category": "praise", "text": "这次朗读语气自然，整体节奏比较稳定。"},
+        {"category": "praise", "text": "你对课文内容很熟悉，句子衔接比较流畅。"},
+        {"category": "issue", "text": "关键问题是个别词尾收音不够清楚。"},
+        {"category": "advice", "text": "建议：目标词先慢读3遍，再放回原句连读3遍。"},
+        {"category": "encourage", "text": "继续保持这个状态，下次会更稳。"},
+    ]
+    out: list[Dict[str, Any]] = []
+    for idx, row in enumerate(defaults, start=1):
+        category = _normalize_teacher_phrase_category(row.get("category"))
+        out.append(
+            {
+                "id": f"default_{category}_{idx:02d}",
+                "text": str(row.get("text") or "").strip(),
+                "category": category,
+                "use_count": 0,
+                "created_at": now_ts,
+                "updated_at": now_ts,
+                "last_used_at": 0,
+                "builtin": True,
+            }
+        )
+    return out
+
+
+def _normalize_teacher_phrase_item(raw: Any, now_ts: int) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    text = _normalize_teacher_phrase_text(raw.get("text"))
+    if not text:
+        return None
+    phrase_id = str(raw.get("id") or "").strip() or f"ph_{uuid.uuid4().hex[:12]}"
+    created_at = _as_non_negative_int(raw.get("created_at"), now_ts)
+    updated_at = _as_non_negative_int(raw.get("updated_at"), created_at)
+    return {
+        "id": phrase_id[:64],
+        "text": text[:220],
+        "category": _normalize_teacher_phrase_category(raw.get("category")),
+        "use_count": _as_non_negative_int(raw.get("use_count"), 0),
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "last_used_at": _as_non_negative_int(raw.get("last_used_at"), 0),
+        "builtin": bool(raw.get("builtin", False)),
+    }
+
+
+def _read_teacher_phrase_bank_unlocked() -> Dict[str, Any]:
+    now_ts = int(time.time())
+    raw: Dict[str, Any] = {}
+    if TEACHER_PHRASE_BANK_PATH.exists():
+        try:
+            parsed = json.loads(TEACHER_PHRASE_BANK_PATH.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raw = parsed
+        except Exception:
+            raw = {}
+
+    normalized_items: list[Dict[str, Any]] = []
+    seen_texts: set[str] = set()
+    items_raw = raw.get("items") if isinstance(raw, dict) else None
+    if isinstance(items_raw, list):
+        for row in items_raw:
+            item = _normalize_teacher_phrase_item(row, now_ts)
+            if not item:
+                continue
+            key = item["text"].lower()
+            if key in seen_texts:
+                continue
+            seen_texts.add(key)
+            normalized_items.append(item)
+
+    if not normalized_items:
+        normalized_items = _default_teacher_phrase_items(now_ts)
+
+    bank = {
+        "version": 1,
+        "updated_at": _as_non_negative_int(raw.get("updated_at"), now_ts),
+        "items": normalized_items,
+    }
+
+    if (not TEACHER_PHRASE_BANK_PATH.exists()) or raw != bank:
+        _write_json_atomic(TEACHER_PHRASE_BANK_PATH, bank)
+
+    return bank
+
+
+def _sorted_teacher_phrase_items(items: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    return sorted(
+        items,
+        key=lambda row: (
+            -_as_non_negative_int(row.get("use_count"), 0),
+            -_as_non_negative_int(row.get("last_used_at"), 0),
+            -_as_non_negative_int(row.get("updated_at"), 0),
+            str(row.get("text", "")).lower(),
+        ),
+    )
+
+
+def _delete_teacher_phrase_from_bank(phrase_id: str) -> Dict[str, Any]:
+    phrase_id = str(phrase_id or "").strip()
+    if not phrase_id:
+        raise HTTPException(status_code=400, detail="phrase_id is required")
+
+    now_ts = int(time.time())
+    with TEACHER_PHRASE_BANK_LOCK:
+        bank = _read_teacher_phrase_bank_unlocked()
+        items = list(bank.get("items") or [])
+        kept: list[Dict[str, Any]] = []
+        deleted: Optional[Dict[str, Any]] = None
+
+        for row in items:
+            item = _normalize_teacher_phrase_item(row, now_ts)
+            if not item:
+                continue
+            if item.get("id") != phrase_id:
+                kept.append(item)
+                continue
+            if bool(item.get("builtin")):
+                raise HTTPException(status_code=400, detail="builtin phrase cannot be deleted")
+            deleted = item
+
+        if not deleted:
+            raise HTTPException(status_code=404, detail="phrase_id not found")
+
+        bank["items"] = kept
+        bank["updated_at"] = now_ts
+        _write_json_atomic(TEACHER_PHRASE_BANK_PATH, bank)
+        return deleted
+
 
 def save_jobs():
     """Persist jobs to disk"""
@@ -1403,19 +1644,122 @@ async def list_reports(
     }
 
 
+def _validate_submission_id(submission_id: str) -> None:
+    if ".." in submission_id or "/" in submission_id or "\\" in submission_id:
+        raise HTTPException(status_code=400, detail="Invalid submission ID")
+
+
+def _find_report_json_path(submission_id: str) -> Optional[Path]:
+    for path in REPORTS_DIR.glob(f"**/{submission_id}.json"):
+        if path.exists():
+            return path
+    return None
+
+
+def _read_report_payload(json_path: Path) -> dict[str, Any]:
+    current = json.loads(json_path.read_text(encoding="utf-8"))
+    return current if isinstance(current, dict) else {}
+
+
+def _freeze_report_feedback(json_path: Path, *, reason: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    current = _read_report_payload(json_path)
+    state = freeze_feedback_optimization(current, reason=reason)
+    _write_json_atomic(json_path, current)
+    return current, state
+
+
+def _feedback_error_message(advisor_feedback: dict[str, Any] | None) -> str:
+    if not isinstance(advisor_feedback, dict):
+        return ""
+    errors = advisor_feedback.get("_advisor_errors")
+    if isinstance(errors, list):
+        joined = " | ".join(str(item or "").strip() for item in errors if str(item or "").strip())
+        if joined:
+            return joined[:1000]
+    return ""
+
+
+def _should_schedule_feedback_optimization(payload: dict[str, Any]) -> bool:
+    state = build_feedback_optimization_state(payload)
+    if state.get("status") != "pending":
+        return False
+    if str(state.get("current_provider") or "") != "azure_fallback":
+        return False
+    if int(state.get("updated_at", 0) or 0) > 0:
+        return False
+    return bool(str(state.get("current_text") or "").strip())
+
+
+def _run_feedback_optimization(submission_id: str, json_path_str: str) -> None:
+    json_path = Path(json_path_str)
+    try:
+        current = _read_report_payload(json_path)
+        state = begin_feedback_optimization(current)
+        if state.get("status") != "optimizing":
+            return
+        expected_version = int(state.get("version", 0) or 0)
+        _write_json_atomic(json_path, current)
+
+        advisor = get_llm_advisor()
+        result = hydrate_scoring_result_for_feedback(current)
+        _, advisor_feedback = advisor.generate_feedback(result)
+
+        latest = _read_report_payload(json_path)
+        provider = (
+            str((advisor_feedback or {}).get("_advisor_provider") or (advisor_feedback or {}).get("provider") or "")
+            .strip()
+            .lower()
+        )
+        overall_comment = str((advisor_feedback or {}).get("overall_comment", "") or "").strip()
+        if not advisor_feedback or provider == "azure_fallback" or not overall_comment:
+            mark_feedback_optimization_pending(latest, error=_feedback_error_message(advisor_feedback))
+            _write_json_atomic(json_path, latest)
+            return
+
+        updated = apply_feedback_optimization_result(
+            latest,
+            advisor_feedback,
+            expected_version=expected_version,
+        )
+        _write_json_atomic(json_path, updated)
+    except Exception as exc:
+        try:
+            latest = _read_report_payload(json_path)
+            mark_feedback_optimization_pending(latest, error=str(exc))
+            _write_json_atomic(json_path, latest)
+        except Exception:
+            logger.warning("Failed to persist feedback optimization error for %s", submission_id, exc_info=True)
+        logger.warning("Feedback optimization failed for %s: %s", submission_id, exc)
+    finally:
+        with FEEDBACK_OPTIMIZATION_LOCK:
+            FEEDBACK_OPTIMIZATION_INFLIGHT.discard(submission_id)
+
+
+def _schedule_feedback_optimization(submission_id: str, json_path: Path) -> bool:
+    with FEEDBACK_OPTIMIZATION_LOCK:
+        if submission_id in FEEDBACK_OPTIMIZATION_INFLIGHT:
+            return False
+        FEEDBACK_OPTIMIZATION_INFLIGHT.add(submission_id)
+
+    worker_thread = threading.Thread(
+        target=_run_feedback_optimization,
+        args=(submission_id, str(json_path)),
+        daemon=True,
+    )
+    worker_thread.start()
+    return True
+
+
+
 @app.get("/api/reports/{submission_id}/data")
 async def get_report_data(submission_id: str):
     """
-    获取报告的完整 JSON 数据，用于报告生成器
+    鑾峰彇鎶ュ憡鐨勫畬鏁?JSON 鏁版嵁锛岀敤浜庢姤鍛婄敓鎴愬櫒
     """
-    if ".." in submission_id or "/" in submission_id or "\\" in submission_id:
-        raise HTTPException(status_code=400, detail="Invalid submission ID")
+    _validate_submission_id(submission_id)
     
-    # 查找 JSON 文件
-    json_path = None
-    for path in REPORTS_DIR.glob(f"**/{submission_id}.json"):
-        json_path = path
-        break
+    # 鏌ユ壘 JSON 鏂囦欢
+    json_path = _find_report_json_path(submission_id)
     
     if not json_path or not json_path.exists():
         raise HTTPException(status_code=404, detail="Report data not found")
@@ -1527,9 +1871,284 @@ async def get_report_data(submission_id: str):
         except Exception as enrich_err:
             logger.warning(f"Phoneme enrichment skipped: {enrich_err}")
 
+        build_feedback_optimization_state(data)
+        if _should_schedule_feedback_optimization(data):
+            _schedule_feedback_optimization(submission_id, json_path)
+
         return data
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to read report: {e}")
+
+
+
+@app.post("/api/reports/{submission_id}/freeze-feedback")
+async def freeze_report_feedback(submission_id: str):
+    _validate_submission_id(submission_id)
+    json_path = _find_report_json_path(submission_id)
+    if not json_path or not json_path.exists():
+        raise HTTPException(status_code=404, detail="Report data not found")
+
+    try:
+        current, state = _freeze_report_feedback(json_path, reason="single_export")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to freeze feedback: {exc}") from exc
+
+    return {
+        "status": "ok",
+        "submission_id": submission_id,
+        "feedback_optimization": state,
+        "feedback_override": current.get("feedback_override"),
+    }
+
+
+@app.post("/api/reports/freeze-feedback-batch")
+async def freeze_report_feedback_batch(payload: FeedbackFreezeBatchRequest):
+    submission_ids = [
+        str(item or "").strip()
+        for item in (payload.submission_ids or [])
+        if str(item or "").strip()
+    ]
+    reason = str(payload.reason or "").strip() or "batch_export"
+    targets: list[tuple[str, Path]] = []
+
+    if submission_ids:
+        for submission_id in submission_ids:
+            _validate_submission_id(submission_id)
+            json_path = _find_report_json_path(submission_id)
+            if json_path and json_path.exists():
+                targets.append((submission_id, json_path))
+    else:
+        targets = [(path.stem, path) for path in REPORTS_DIR.glob("**/*.json") if path.exists()]
+
+    frozen_ids: list[str] = []
+    for submission_id, json_path in targets:
+        try:
+            _freeze_report_feedback(json_path, reason=reason)
+            frozen_ids.append(submission_id)
+        except Exception:
+            logger.warning("Failed to freeze feedback for %s during batch export", submission_id, exc_info=True)
+
+    return {
+        "status": "ok",
+        "reason": reason,
+        "frozen_count": len(frozen_ids),
+        "submission_ids": frozen_ids,
+    }
+
+
+@app.post("/api/report-export/save")
+def save_report_export(payload: ReportExportSaveRequest):
+    saved_path = _save_report_export_file(payload.filename, payload.image_base64)
+    return {
+        "status": "ok",
+        "file_name": saved_path.name,
+        "saved_path": str(saved_path),
+        "directory": str(saved_path.parent),
+    }
+
+
+@app.post("/api/report-export/save-batch")
+def save_report_export_batch(payload: ReportExportBatchSaveRequest):
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="No export items provided")
+
+    saved_files: list[dict[str, str]] = []
+    for item in payload.items:
+        saved_path = _save_report_export_file(item.filename, item.image_base64)
+        saved_files.append(
+            {
+                "file_name": saved_path.name,
+                "saved_path": str(saved_path),
+            }
+        )
+
+    directory = str(Path(saved_files[0]["saved_path"]).parent) if saved_files else str(_resolve_report_export_dir())
+    return {
+        "status": "ok",
+        "saved_count": len(saved_files),
+        "directory": directory,
+        "files": saved_files,
+    }
+
+
+
+@app.post("/api/reports/{submission_id}/feedback-override")
+async def update_report_feedback_override(submission_id: str, payload: FeedbackOverrideRequest):
+    _validate_submission_id(submission_id)
+    json_path = _find_report_json_path(submission_id)
+    if not json_path or not json_path.exists():
+        raise HTTPException(status_code=404, detail="Report data not found")
+
+    text = str(payload.integrated_feedback_text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="integrated_feedback_text is required")
+    if len(text) > 4000:
+        raise HTTPException(status_code=400, detail="integrated_feedback_text too long (max 4000 chars)")
+
+    updated_by = str(payload.updated_by or "").strip()
+    override: Dict[str, Any] = {
+        "integrated_feedback_text": text,
+        "updated_at": int(time.time()),
+    }
+    if updated_by:
+        override["updated_by"] = updated_by[:60]
+
+    try:
+        current = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(current, dict):
+            current = {}
+        current["feedback_override"] = override
+        _write_json_atomic(json_path, current)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to update feedback override: {e}")
+
+    return {
+        "status": "ok",
+        "submission_id": submission_id,
+        "feedback_override": override,
+    }
+
+
+@app.delete("/api/reports/{submission_id}/feedback-override")
+async def clear_report_feedback_override(submission_id: str):
+    _validate_submission_id(submission_id)
+    json_path = _find_report_json_path(submission_id)
+    if not json_path or not json_path.exists():
+        raise HTTPException(status_code=404, detail="Report data not found")
+
+    try:
+        current = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(current, dict):
+            current = {}
+        had_override = bool(current.get("feedback_override"))
+        current.pop("feedback_override", None)
+        _write_json_atomic(json_path, current)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to clear feedback override: {e}")
+
+    return {
+        "status": "ok",
+        "submission_id": submission_id,
+        "cleared": had_override,
+    }
+
+
+@app.get("/api/teacher-phrases")
+def get_teacher_phrases():
+    try:
+        with TEACHER_PHRASE_BANK_LOCK:
+            bank = _read_teacher_phrase_bank_unlocked()
+            items = _sorted_teacher_phrase_items(list(bank.get("items") or []))
+        return {
+            "status": "ok",
+            "updated_at": _as_non_negative_int(bank.get("updated_at"), 0),
+            "items": items,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to read teacher phrase bank: {e}")
+        raise HTTPException(status_code=500, detail="Failed to read teacher phrase bank")
+
+
+@app.post("/api/teacher-phrases")
+def add_teacher_phrase(payload: TeacherPhraseCreateRequest):
+    text = _normalize_teacher_phrase_text(payload.text)
+    if not text:
+        raise HTTPException(status_code=400, detail="text is required")
+    if len(text) > 220:
+        raise HTTPException(status_code=400, detail="text too long (max 220 chars)")
+    category = _normalize_teacher_phrase_category(payload.category)
+    now_ts = int(time.time())
+
+    try:
+        with TEACHER_PHRASE_BANK_LOCK:
+            bank = _read_teacher_phrase_bank_unlocked()
+            items = list(bank.get("items") or [])
+            text_key = text.lower()
+            for idx, row in enumerate(items):
+                existing = _normalize_teacher_phrase_item(row, now_ts)
+                if not existing:
+                    continue
+                if existing["text"].lower() == text_key:
+                    if existing.get("category") != category:
+                        existing["category"] = category
+                        existing["updated_at"] = now_ts
+                        items[idx] = existing
+                        bank["items"] = items
+                        bank["updated_at"] = now_ts
+                        _write_json_atomic(TEACHER_PHRASE_BANK_PATH, bank)
+                    return {"status": "ok", "created": False, "item": existing}
+
+            new_item: Dict[str, Any] = {
+                "id": f"ph_{uuid.uuid4().hex[:12]}",
+                "text": text,
+                "category": category,
+                "use_count": 0,
+                "created_at": now_ts,
+                "updated_at": now_ts,
+                "last_used_at": 0,
+                "builtin": False,
+            }
+            items.append(new_item)
+            bank["items"] = items
+            bank["updated_at"] = now_ts
+            _write_json_atomic(TEACHER_PHRASE_BANK_PATH, bank)
+            return {"status": "ok", "created": True, "item": new_item}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to add teacher phrase: {e}")
+        raise HTTPException(status_code=500, detail="Failed to add teacher phrase")
+
+
+@app.post("/api/teacher-phrases/use")
+def mark_teacher_phrase_used(payload: TeacherPhraseUseRequest):
+    phrase_id = str(payload.phrase_id or "").strip()
+    if not phrase_id:
+        raise HTTPException(status_code=400, detail="phrase_id is required")
+    now_ts = int(time.time())
+
+    try:
+        with TEACHER_PHRASE_BANK_LOCK:
+            bank = _read_teacher_phrase_bank_unlocked()
+            items = list(bank.get("items") or [])
+            for idx, row in enumerate(items):
+                item = _normalize_teacher_phrase_item(row, now_ts)
+                if not item or item.get("id") != phrase_id:
+                    continue
+                item["use_count"] = _as_non_negative_int(item.get("use_count"), 0) + 1
+                item["last_used_at"] = now_ts
+                item["updated_at"] = now_ts
+                items[idx] = item
+                bank["items"] = items
+                bank["updated_at"] = now_ts
+                _write_json_atomic(TEACHER_PHRASE_BANK_PATH, bank)
+                return {"status": "ok", "item": item}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to mark teacher phrase usage: {e}")
+        raise HTTPException(status_code=500, detail="Failed to update teacher phrase usage")
+
+    raise HTTPException(status_code=404, detail="phrase_id not found")
+
+
+@app.delete("/api/teacher-phrases/{phrase_id}")
+def delete_teacher_phrase(phrase_id: str):
+    try:
+        deleted = _delete_teacher_phrase_from_bank(phrase_id)
+        return {"status": "ok", "deleted": True, "item": deleted}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to delete teacher phrase: {e}")
+        raise HTTPException(status_code=500, detail="Failed to delete teacher phrase")
+
 
 
 _WORD_TOKEN_PATTERN = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
