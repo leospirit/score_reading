@@ -1,5 +1,13 @@
 import { Link, useLocation } from 'react-router-dom';
-import { LayoutDashboard, History, Settings, Upload, Film, Activity } from 'lucide-react';
+import {
+    LayoutDashboard,
+    History,
+    Settings,
+    Upload,
+    Film,
+    FolderKanban,
+    Wrench,
+} from 'lucide-react';
 import { useState } from 'react';
 import SettingsModal from './SettingsModal';
 import UploadModal from './UploadModal';
@@ -9,7 +17,40 @@ export default function Navigation() {
     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
     const [isUploadOpen, setIsUploadOpen] = useState(false);
 
-    const isActive = (path: string) => location.pathname === path;
+    const isActive = (paths: readonly string[]) => paths.includes(location.pathname);
+
+    const primaryLinks = [
+        {
+            to: '/',
+            label: '工作台',
+            icon: LayoutDashboard,
+            activePaths: ['/', '/dashboard-pro'],
+        },
+        {
+            to: '/report-center',
+            label: '报告中心',
+            icon: FolderKanban,
+            activePaths: ['/report-builder', '/report-center'],
+        },
+        {
+            to: '/history',
+            label: '历史记录',
+            icon: History,
+            activePaths: ['/history'],
+        },
+        {
+            to: '/word-clips',
+            label: 'Word Clips',
+            icon: Film,
+            activePaths: ['/word-clips'],
+        },
+        {
+            to: '/tools/diagnostics',
+            label: '工具',
+            icon: Wrench,
+            activePaths: ['/diagnostics', '/tools', '/tools/diagnostics'],
+        },
+    ] as const;
 
     return (
         <>
@@ -26,60 +67,22 @@ export default function Navigation() {
 
                         {/* Nav Links */}
                         <div className="hidden md:flex items-center gap-1">
-                            <Link
-                                to="/"
-                                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all ${isActive('/')
-                                    ? 'bg-primary/10 text-primary border border-primary/20'
-                                    : 'text-gray-400 hover:text-white hover:bg-white/5 border border-transparent'
-                                    }`}
-                            >
-                                <LayoutDashboard className="w-4 h-4" />
-                                Dashboard
-                            </Link>
-                            <Link
-                                to="/history"
-                                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all ${isActive('/history')
-                                    ? 'bg-primary/10 text-primary border border-primary/20'
-                                    : 'text-gray-400 hover:text-white hover:bg-white/5 border border-transparent'
-                                    }`}
-                            >
-                                <History className="w-4 h-4" />
-                                History
-                            </Link>
-                            <Link
-                                to="/report-builder"
-                                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all ${isActive('/report-builder')
-                                    ? 'bg-primary/10 text-primary border border-primary/20'
-                                    : 'text-gray-400 hover:text-white hover:bg-white/5 border border-transparent'
-                                    }`}
-                            >
-                                <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                    <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
-                                    <path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6" />
-                                    <rect x="6" y="14" width="12" height="8" rx="1" />
-                                </svg>
-                                Print
-                            </Link>
-                            <Link
-                                to="/word-clips"
-                                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all ${isActive('/word-clips')
-                                    ? 'bg-primary/10 text-primary border border-primary/20'
-                                    : 'text-gray-400 hover:text-white hover:bg-white/5 border border-transparent'
-                                    }`}
-                            >
-                                <Film className="w-4 h-4" />
-                                Word Clips
-                            </Link>
-                            <Link
-                                to="/diagnostics"
-                                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all ${isActive('/diagnostics')
-                                    ? 'bg-primary/10 text-primary border border-primary/20'
-                                    : 'text-gray-400 hover:text-white hover:bg-white/5 border border-transparent'
-                                    }`}
-                            >
-                                <Activity className="w-4 h-4" />
-                                Diagnostics
-                            </Link>
+                            {primaryLinks.map((item) => {
+                                const Icon = item.icon;
+                                return (
+                                    <Link
+                                        key={item.to}
+                                        to={item.to}
+                                        className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all ${isActive(item.activePaths)
+                                            ? 'bg-primary/10 text-primary border border-primary/20'
+                                            : 'text-gray-400 hover:text-white hover:bg-white/5 border border-transparent'
+                                            }`}
+                                    >
+                                        <Icon className="w-4 h-4" />
+                                        {item.label}
+                                    </Link>
+                                );
+                            })}
                         </div>
                     </div>
 
