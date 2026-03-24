@@ -2,6 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -144,6 +145,91 @@ class PhonemeVideoMessageTests(unittest.TestCase):
                 {"word": "sausages", "phoneme": "JH", "kind": "sound", "url": "https://example.com/jh-1.mp4"},
             ],
         )
+
+    def test_pick_parent_push_links_prefers_signed_url_when_probe_is_inconclusive(self):
+        items = [
+            {
+                "phoneme": "W",
+                "matches": [
+                    {
+                        "signed_url": "https://cdn.example.com/w.mp4",
+                        "local_url": "/api/sos/assets/phonemes/w-sound/animation/w-sound.mp4",
+                        "kind": "animation",
+                    }
+                ],
+            }
+        ]
+
+        with mock.patch.object(server, "_probe_signed_video_url", return_value=None, create=True):
+            links = server._pick_parent_push_links(items, max_links=1, public_base_url="")
+
+        self.assertEqual(
+            links,
+            [
+                {
+                    "phoneme": "W",
+                    "kind": "animation",
+                    "url": "https://cdn.example.com/w.mp4",
+                }
+            ],
+        )
+
+    def test_pick_parent_push_links_builds_absolute_local_fallback_when_public_base_is_available(self):
+        items = [
+            {
+                "phoneme": "W",
+                "matches": [
+                    {
+                        "signed_url": "https://bad.example.com/w.mp4",
+                        "local_url": "/api/sos/assets/phonemes/w-sound/animation/w-sound.mp4",
+                        "kind": "animation",
+                    }
+                ],
+            }
+        ]
+
+        with mock.patch.object(server, "_probe_signed_video_url", return_value=False, create=True):
+            links = server._pick_parent_push_links(
+                items,
+                max_links=1,
+                public_base_url="https://school.example.com",
+            )
+
+        self.assertEqual(
+            links,
+            [
+                {
+                    "phoneme": "W",
+                    "kind": "animation",
+                    "url": "https://school.example.com/api/sos/assets/phonemes/w-sound/animation/w-sound.mp4",
+                }
+            ],
+        )
+
+    def test_pick_grouped_parent_push_links_omits_relative_local_fallback_without_public_base(self):
+        items = [
+            {
+                "phoneme": "W",
+                "matches": [
+                    {
+                        "signed_url": "https://bad.example.com/w.mp4",
+                        "local_url": "/api/sos/assets/phonemes/w-sound/animation/w-sound.mp4",
+                        "kind": "animation",
+                    }
+                ],
+            }
+        ]
+
+        with mock.patch.object(server, "_probe_signed_video_url", return_value=False, create=True):
+            grouped_links = server._pick_grouped_parent_push_links(
+                items=items,
+                grouped_focus_word_phonemes=[{"word": "wardrobe", "phonemes": ["W"]}],
+                max_links=1,
+                per_word=1,
+                public_base_url="",
+            )
+
+        self.assertEqual(grouped_links, [])
 
 
 if __name__ == "__main__":

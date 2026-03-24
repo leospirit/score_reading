@@ -15,7 +15,7 @@ import tempfile
 from collections import Counter
 from typing import Any, Dict, Optional
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urljoin
 import requests
 try:
     from qcloud_cos import CosConfig, CosS3Client
@@ -85,6 +85,12 @@ _cors_allow_credentials = "*" not in _cors_origins
 if not _cors_allow_credentials:
     logger.warning("CORS_ALLOW_ORIGINS contains '*'; disabling credentials for CORS safety.")
 
+PARENT_PUSH_PUBLIC_BASE_URL = str(
+    os.getenv("PARENT_PUSH_PUBLIC_BASE_URL", "")
+    or os.getenv("PUBLIC_BASE_URL", "")
+    or ""
+).strip().rstrip("/")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -136,15 +142,21 @@ class FeedbackFreezeBatchRequest(BaseModel):
 class ReportExportSaveRequest(BaseModel):
     filename: str
     image_base64: str
+    class_name: Optional[str] = None
 
 
 class ReportExportBatchSaveItem(BaseModel):
     filename: str
     image_base64: str
+    class_name: Optional[str] = None
 
 
 class ReportExportBatchSaveRequest(BaseModel):
     items: list[ReportExportBatchSaveItem]
+
+
+class ReportExportOpenDirectoryRequest(BaseModel):
+    directory: str
 
 
 class TeacherPhraseCreateRequest(BaseModel):
@@ -235,6 +247,9 @@ PRON_FOCUS_CACHE_TTL_SECONDS = 45.0
 COS_SIGN_CLIENT_LOCK = threading.Lock()
 COS_SIGN_CLIENT: Any = None
 COS_SIGN_CLIENT_KEY = ""
+SIGNED_VIDEO_URL_CHECK_LOCK = threading.Lock()
+SIGNED_VIDEO_URL_CHECK_CACHE: Dict[str, tuple[float, Optional[bool]]] = {}
+SIGNED_VIDEO_URL_CHECK_TTL_SECONDS = 300.0
 
 
 def _read_float_env(name: str, default: float) -> float:
@@ -295,6 +310,25 @@ def _sanitize_export_filename(filename: str) -> str:
     return name
 
 
+def _sanitize_export_path_segment(value: Optional[str]) -> str:
+    name = str(value or "").strip()
+    name = re.sub(r"[\\/]+", "_", name)
+    name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name)
+    name = name.strip(" .")
+    return name
+
+
+def _build_report_export_archive_dir(class_name: Optional[str]) -> Path:
+    export_dir = _resolve_report_export_dir()
+    safe_class_name = _sanitize_export_path_segment(class_name)
+    class_dir = safe_class_name or "unknown"
+    grade_match = re.search(r"([一二三四五六]年级)", str(class_name or ""))
+    grade_dir = _sanitize_export_path_segment(grade_match.group(1) if grade_match else "")
+    if grade_dir and safe_class_name:
+        return export_dir / grade_dir / safe_class_name
+    return export_dir / "未分类" / class_dir
+
+
 def _decode_report_export_image(image_base64: str) -> bytes:
     try:
         payload = base64.b64decode(str(image_base64 or ""), validate=True)
@@ -305,13 +339,37 @@ def _decode_report_export_image(image_base64: str) -> bytes:
     return payload
 
 
-def _save_report_export_file(filename: str, image_base64: str) -> Path:
-    export_dir = _resolve_report_export_dir()
-    export_dir.mkdir(parents=True, exist_ok=True)
+def _save_report_export_file(filename: str, image_base64: str, class_name: Optional[str] = None) -> Path:
+    archive_dir = _build_report_export_archive_dir(class_name)
+    archive_dir.mkdir(parents=True, exist_ok=True)
     safe_name = _sanitize_export_filename(filename)
-    output_path = export_dir / safe_name
+    output_path = archive_dir / safe_name
     output_path.write_bytes(_decode_report_export_image(image_base64))
     return output_path.resolve()
+
+
+def _open_report_export_directory(directory: str) -> Path:
+    export_dir = _resolve_report_export_dir()
+    requested_path = Path(str(directory or "").strip()).expanduser()
+    if not requested_path.is_absolute():
+        requested_path = export_dir / requested_path
+    requested_path = requested_path.resolve()
+    try:
+        requested_path.relative_to(export_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Directory must stay within export output dir") from exc
+    if not requested_path.exists() or not requested_path.is_dir():
+        raise HTTPException(status_code=404, detail="Directory not found")
+
+    if os.name == "nt":
+        os.startfile(str(requested_path))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        import subprocess
+        subprocess.Popen(["open", str(requested_path)])
+    else:
+        import subprocess
+        subprocess.Popen(["xdg-open", str(requested_path)])
+    return requested_path
 
 
 WORK_TMP_RETENTION_HOURS = max(0.0, _read_float_env("WORK_TMP_RETENTION_HOURS", 24.0))
@@ -1575,6 +1633,7 @@ async def delete_report(submission_id: str):
 
 class BatchDeleteRequest(BaseModel):
     ids: list[str]
+    delete_uploads: bool = False
 
 @app.post("/api/reports/batch-delete")
 async def batch_delete_reports(request: BatchDeleteRequest):
@@ -1611,8 +1670,9 @@ async def batch_delete_reports(request: BatchDeleteRequest):
             # Maybe it doesn't exist on disk (just job record), that's fine
             pass
         
-        # 2. Delete source upload artifacts (audio + sidecars)
-        upload_deleted_total += _delete_upload_artifacts_for_submission(sub_id)
+        # 2. Delete source upload artifacts (audio + sidecars) only when explicitly requested
+        if bool(request.delete_uploads):
+            upload_deleted_total += _delete_upload_artifacts_for_submission(sub_id)
 
         # 3. Mark for Job Deletion
         # Check by key
@@ -2036,7 +2096,7 @@ async def freeze_report_feedback_batch(payload: FeedbackFreezeBatchRequest):
 
 @app.post("/api/report-export/save")
 def save_report_export(payload: ReportExportSaveRequest):
-    saved_path = _save_report_export_file(payload.filename, payload.image_base64)
+    saved_path = _save_report_export_file(payload.filename, payload.image_base64, payload.class_name)
     return {
         "status": "ok",
         "file_name": saved_path.name,
@@ -2052,7 +2112,7 @@ def save_report_export_batch(payload: ReportExportBatchSaveRequest):
 
     saved_files: list[dict[str, str]] = []
     for item in payload.items:
-        saved_path = _save_report_export_file(item.filename, item.image_base64)
+        saved_path = _save_report_export_file(item.filename, item.image_base64, item.class_name)
         saved_files.append(
             {
                 "file_name": saved_path.name,
@@ -2066,6 +2126,15 @@ def save_report_export_batch(payload: ReportExportBatchSaveRequest):
         "saved_count": len(saved_files),
         "directory": directory,
         "files": saved_files,
+    }
+
+
+@app.post("/api/report-export/open-directory")
+def open_report_export_directory(payload: ReportExportOpenDirectoryRequest):
+    opened_path = _open_report_export_directory(payload.directory)
+    return {
+        "status": "ok",
+        "directory": str(opened_path),
     }
 
 
@@ -2206,7 +2275,13 @@ async def get_report_phoneme_videos(submission_id: str, top_n: int = 3, per_phon
 
 
 @app.get("/api/reports/{submission_id}/phoneme-video-message")
-async def get_report_phoneme_video_message(submission_id: str, top_n: int = 3, per_phoneme: int = 2, max_links: int = 3):
+async def get_report_phoneme_video_message(
+    request: Request,
+    submission_id: str,
+    top_n: int = 3,
+    per_phoneme: int = 2,
+    max_links: int = 3,
+):
     """
     生成可直接发送给家长的文本消息（含针对性发音视频链接）。
     """
@@ -2215,13 +2290,19 @@ async def get_report_phoneme_video_message(submission_id: str, top_n: int = 3, p
     grouped_focus_word_phonemes = payload.get("grouped_focus_word_phonemes") or []
     if not isinstance(grouped_focus_word_phonemes, list):
         grouped_focus_word_phonemes = []
+    public_base_url = _resolve_parent_push_public_base(request)
     grouped_links = _pick_grouped_parent_push_links(
         items=items if isinstance(items, list) else [],
         grouped_focus_word_phonemes=grouped_focus_word_phonemes,
         max_links=max_links,
         per_word=1,
+        public_base_url=public_base_url,
     )
-    links = grouped_links or _pick_parent_push_links(items if isinstance(items, list) else [], max_links=max_links)
+    links = grouped_links or _pick_parent_push_links(
+        items if isinstance(items, list) else [],
+        max_links=max_links,
+        public_base_url=public_base_url,
+    )
     focus_words = payload.get("focus_words") or []
     if not isinstance(focus_words, list):
         focus_words = []
@@ -3370,6 +3451,97 @@ def _build_signed_cos_url_from_rel(rel_path: str, expire_seconds: Optional[int] 
         return ""
 
 
+def _probe_signed_video_url(url: str) -> Optional[bool]:
+    token = str(url or "").strip()
+    if not token:
+        return False
+
+    now = time.time()
+    with SIGNED_VIDEO_URL_CHECK_LOCK:
+        cached = SIGNED_VIDEO_URL_CHECK_CACHE.get(token)
+        if cached and (now - cached[0]) < SIGNED_VIDEO_URL_CHECK_TTL_SECONDS:
+            return cached[1]
+
+    ok: Optional[bool] = None
+    try:
+        response = requests.get(
+            token,
+            stream=True,
+            timeout=(3.0, 8.0),
+            allow_redirects=True,
+            headers={"Range": "bytes=0-0"},
+        )
+        try:
+            status_code = int(response.status_code or 0)
+            if 200 <= status_code < 400:
+                ok = True
+            elif status_code in (403, 404, 410):
+                ok = False
+            else:
+                ok = None
+        finally:
+            response.close()
+    except Exception:
+        ok = None
+
+    with SIGNED_VIDEO_URL_CHECK_LOCK:
+        if ok is not None:
+            SIGNED_VIDEO_URL_CHECK_CACHE[token] = (now, ok)
+        else:
+            SIGNED_VIDEO_URL_CHECK_CACHE.pop(token, None)
+    return ok
+
+
+def _is_local_origin(origin: str) -> bool:
+    token = str(origin or "").strip()
+    if not token:
+        return True
+    try:
+        host = (urlparse(token).hostname or "").strip().lower()
+    except Exception:
+        return True
+    return host in {"", "localhost", "127.0.0.1", "::1"}
+
+
+def _resolve_parent_push_public_base(request: Optional[Request] = None) -> str:
+    if PARENT_PUSH_PUBLIC_BASE_URL:
+        return PARENT_PUSH_PUBLIC_BASE_URL
+    if request is None:
+        return ""
+    base_url = str(request.base_url or "").strip().rstrip("/")
+    if not base_url or _is_local_origin(base_url):
+        return ""
+    return base_url
+
+
+def _to_public_parent_push_url(url: str, public_base_url: str = "") -> str:
+    token = str(url or "").strip()
+    if not token:
+        return ""
+    parsed = urlparse(token)
+    if parsed.scheme and parsed.netloc:
+        return token
+    if not token.startswith("/"):
+        return token
+    base = str(public_base_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    return urljoin(f"{base}/", token.lstrip("/"))
+
+
+def _pick_preferred_parent_push_url(match: dict[str, Any], public_base_url: str = "") -> str:
+    signed_url = str(match.get("signed_url") or "").strip()
+    local_url = str(match.get("local_url") or "").strip()
+    if signed_url:
+        signed_status = _probe_signed_video_url(signed_url)
+        if signed_status is True or signed_status is None:
+            return signed_url
+    public_local_url = _to_public_parent_push_url(local_url, public_base_url=public_base_url)
+    if public_local_url:
+        return public_local_url
+    return ""
+
+
 SOS_PHONEME_FOLDER_MAP: dict[str, list[str]] = {
     "p": ["p-sound"],
     "b": ["b-sound"],
@@ -3635,7 +3807,7 @@ def _pick_sos_video_rows(match: dict[str, Any], per_phoneme: int) -> list[dict[s
     return rows
 
 
-def _pick_parent_push_links(items: list[dict[str, Any]], max_links: int) -> list[dict[str, str]]:
+def _pick_parent_push_links(items: list[dict[str, Any]], max_links: int, public_base_url: str = "") -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     limit = max(1, min(int(max_links or 3), 8))
     for row in items:
@@ -3646,7 +3818,7 @@ def _pick_parent_push_links(items: list[dict[str, Any]], max_links: int) -> list
         for match in matches:
             if not isinstance(match, dict):
                 continue
-            url = str(match.get("signed_url") or match.get("local_url") or "").strip()
+            url = _pick_preferred_parent_push_url(match, public_base_url=public_base_url)
             if not url:
                 continue
             kind = str(match.get("kind") or "video").strip()
@@ -3669,6 +3841,7 @@ def _pick_grouped_parent_push_links(
     grouped_focus_word_phonemes: list[dict[str, Any]],
     max_links: int,
     per_word: int = 1,
+    public_base_url: str = "",
 ) -> list[dict[str, str]]:
     if not isinstance(items, list) or not isinstance(grouped_focus_word_phonemes, list):
         return []
@@ -3704,7 +3877,7 @@ def _pick_grouped_parent_push_links(
                 continue
             matches = item_lookup.get(phoneme) or []
             for match in matches:
-                url = str(match.get("signed_url") or match.get("local_url") or "").strip()
+                url = _pick_preferred_parent_push_url(match, public_base_url=public_base_url)
                 if not url:
                     continue
                 kind = str(match.get("kind") or "video").strip()

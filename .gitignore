@@ -35,10 +35,19 @@ data/config.yaml
 data/out/
 data/uploads/
 data/work/
+data/postgres/
+data/sos_assets_english_full/
+data/phoneme_patch_missing_5s/
 data/script_references/
 data/word_clips/
 data/tmp*
 data/jobs.json
+data/teacher_phrase_bank.json
+data/cos_audit_*.txt
+data/manifest_animation_only_*.csv
+data/tmp_*.*
+data/tmp*.json
+data/tmp*.html
 
 # Local caches / bytecode
 __pycache__/

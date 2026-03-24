@@ -1,6 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
-import { History, Search, Calendar, ExternalLink, Loader2, AlertCircle, TrendingUp, Trash2, RefreshCw, Copy, Clock3 } from 'lucide-react';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { History, Search, Calendar, ExternalLink, Loader2, AlertCircle, TrendingUp, Trash2, RefreshCw, Copy, Clock3, ChevronDown, ChevronRight } from 'lucide-react';
 import { API_HOST } from '../config/api';
+import { groupReportsByGradeAndClass } from './historyGrouping';
+import { filterReportsForDeleteScope, normalizeDeleteScopeSelection, type HistoryDeleteScopeMode } from './historyDeleteScope';
 
 interface Report {
     id: string;
@@ -100,6 +102,8 @@ interface ConfirmDialogState {
     confirmLabel: string;
     tone: 'danger' | 'primary';
 }
+
+type DeleteScopeValue = 'all' | 'grade' | 'class';
 
 type BackendHealthState = 'checking' | 'ok' | 'down';
 type HistoryStatusFilter = 'all' | 'queued' | 'processing' | 'failed' | 'completed';
@@ -222,8 +226,8 @@ const formatActionError = (action: string, value: unknown, fallback: string): st
 
 export default function HistoryPage() {
     const [reports, setReports] = useState<Report[]>([]);
+    const [allReportRows, setAllReportRows] = useState<Report[]>([]);
     const [reportTotal, setReportTotal] = useState(0);
-    const [serverTotalPages, setServerTotalPages] = useState(1);
     const [isLoading, setIsLoading] = useState(true);
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [isRefreshCoolingDown, setIsRefreshCoolingDown] = useState(false);
@@ -245,6 +249,12 @@ export default function HistoryPage() {
     const [copiedReportId, setCopiedReportId] = useState<string | null>(null);
     const [actionNotice, setActionNotice] = useState<{ type: 'success' | 'error' | 'info'; title: string; message: string } | null>(null);
     const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+    const [expandedGrades, setExpandedGrades] = useState<Record<string, boolean>>({});
+    const [expandedClasses, setExpandedClasses] = useState<Record<string, boolean>>({});
+    const [deleteScope, setDeleteScope] = useState<DeleteScopeValue>('class');
+    const [deleteScopeGrade, setDeleteScopeGrade] = useState('');
+    const [deleteScopeClass, setDeleteScopeClass] = useState('');
+    const [deleteScopeUploads, setDeleteScopeUploads] = useState(false);
     const [rescorePendingIds, setRescorePendingIds] = useState<Set<string>>(new Set());
     const [searchTerm, setSearchTerm] = useState(() => {
         try {
@@ -484,17 +494,40 @@ export default function HistoryPage() {
         const data = await response.json();
         if (Array.isArray(data)) {
             setReports(data);
+            setAllReportRows(data);
             setReportTotal(data.length);
-            setServerTotalPages(1);
+            setLastSyncAt(Date.now());
             return;
         }
         const payload = data as Partial<ReportListResponse>;
-        setReports(Array.isArray(payload.items) ? payload.items : []);
+        const pageItems = Array.isArray(payload.items) ? payload.items : [];
+        setReports(pageItems);
+        setAllReportRows(Array.isArray(payload.items) ? payload.items : []);
         setReportTotal(Number(payload.total || 0));
-        setServerTotalPages(Math.max(1, Number(payload.total_pages || 1)));
         const resolvedPage = Math.max(1, Number(payload.page || 1));
         if (resolvedPage !== currentPage) {
             setCurrentPage(resolvedPage);
+        }
+        if (usesReportPagination && Number(payload.total || 0) > pageItems.length) {
+            try {
+                const allParams = new URLSearchParams();
+                allParams.set('page', '1');
+                allParams.set('page_size', String(Math.max(Number(payload.total || 0), pageItems.length)));
+                if (searchDebounced) allParams.set('search', searchDebounced);
+                if (dateRangeFilter !== 'all') allParams.set('date_range', dateRangeFilter);
+                const allResponse = await fetchWithTimeout(`${API_HOST}/api/reports?${allParams.toString()}`);
+                if (allResponse.ok) {
+                    const allData = await allResponse.json();
+                    if (Array.isArray(allData)) {
+                        setAllReportRows(allData);
+                    } else {
+                        const allPayload = allData as Partial<ReportListResponse>;
+                        setAllReportRows(Array.isArray(allPayload.items) ? allPayload.items : pageItems);
+                    }
+                }
+            } catch {
+                setAllReportRows(pageItems);
+            }
         }
         setLastSyncAt(Date.now());
     };
@@ -881,8 +914,55 @@ export default function HistoryPage() {
     };
 
     // Server-side pagination
-    const totalPages = usesReportPagination ? Math.max(1, serverTotalPages) : 1;
     const paginatedReports = filteredReports;
+    const allFilteredReportRows = allReportRows.filter((row) => isWithinDateRange(Number(row.timestamp || 0)));
+    const allGroupingSource = usesReportPagination ? allFilteredReportRows : filteredReports;
+    const groupedReports = useMemo(() => groupReportsByGradeAndClass(allGroupingSource), [allGroupingSource]);
+    const selectableReports = isJobOnlyView ? paginatedReports : allGroupingSource;
+    const visibleReportCount = isJobOnlyView ? paginatedReports.length : allGroupingSource.length;
+    const availableDeleteGrades = groupedReports.map((group) => group.gradeName);
+    const availableDeleteClasses = groupedReports.find((group) => group.gradeName === deleteScopeGrade)?.classes.map((group) => group.className) ?? [];
+
+    useEffect(() => {
+        const normalized = normalizeDeleteScopeSelection(
+            availableDeleteGrades,
+            availableDeleteClasses,
+            deleteScope as HistoryDeleteScopeMode,
+            deleteScopeGrade,
+            deleteScopeClass,
+        );
+        if (normalized.gradeName !== deleteScopeGrade) {
+            setDeleteScopeGrade(normalized.gradeName);
+        }
+        if (normalized.className !== deleteScopeClass) {
+            setDeleteScopeClass(normalized.className);
+        }
+    }, [availableDeleteGrades, availableDeleteClasses, deleteScope, deleteScopeGrade, deleteScopeClass]);
+
+    const scopedDeleteReports = isJobOnlyView
+        ? []
+        : filterReportsForDeleteScope(
+            allGroupingSource,
+            deleteScope as HistoryDeleteScopeMode,
+            deleteScopeGrade,
+            deleteScopeClass,
+        );
+    const scopedDeleteIds = scopedDeleteReports.map((report) => String(report.id || '').trim()).filter(Boolean);
+    const deleteScopeSummary = deleteScope === 'all'
+        ? '全部报告'
+        : deleteScope === 'grade'
+            ? `${deleteScopeGrade || '当前年级'}`
+            : `${deleteScopeClass || '当前班级'}`;
+
+    const isGradeExpanded = (gradeName: string) => expandedGrades[gradeName] ?? true;
+    const isClassExpanded = (gradeName: string, className: string) => expandedClasses[`${gradeName}::${className}`] ?? false;
+    const toggleGradeExpanded = (gradeName: string) => {
+        setExpandedGrades((prev) => ({ ...prev, [gradeName]: !(prev[gradeName] ?? true) }));
+    };
+    const toggleClassExpanded = (gradeName: string, className: string) => {
+        const key = `${gradeName}::${className}`;
+        setExpandedClasses((prev) => ({ ...prev, [key]: !(prev[key] ?? false) }));
+    };
 
     const CircularScore = ({ score, status }: { score?: number, status?: string }) => {
         if (status === 'queued') {
@@ -934,6 +1014,139 @@ export default function HistoryPage() {
                         {safeScore > 0 ? Math.round(safeScore) + "%" : "--"}
                     </span>
                 </div>
+            </div>
+        );
+    };
+
+    const renderHistoryRow = (report: Report) => {
+        const { label, color } = getLevelInfo(report.score, report.status);
+        const isSelected = selectedIds.has(report.id);
+        const canOpenReport = !report.status;
+        const isFailedRow = report.status === 'failed';
+        const isRead = canOpenReport && readReportIds.has(report.id);
+        const isRescorePending = rescorePendingIds.has(report.id);
+
+        return (
+            <div
+                key={report.id}
+                className={`p-6 flex items-center gap-6 transition-colors group ${isSelected ? 'bg-primary/5' : 'hover:bg-white/[0.02]'} ${isSelectionMode ? 'cursor-pointer' : ''}`}
+                onClick={() => isSelectionMode && handleToggleSelect(report.id)}
+            >
+                {isSelectionMode && (
+                    <div className="shrink-0 animate-in fade-in zoom-in duration-200">
+                        <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => handleToggleSelect(report.id)}
+                            className="w-5 h-5 rounded border-gray-600 bg-gray-700 text-primary focus:ring-primary focus:ring-offset-gray-900 cursor-pointer pointer-events-none"
+                        />
+                    </div>
+                )}
+
+                <div className="w-2.5 h-2.5 shrink-0 flex items-center justify-center">
+                    {canOpenReport && !isRead && (
+                        <div className="w-2.5 h-2.5 rounded-full bg-green-500 shadow-[0_0_10px_rgba(34,197,94,0.5)] animate-pulse" title="Unread" />
+                    )}
+                </div>
+
+                <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 mb-1">
+                        <h3 className={`text-lg transition-colors ${canOpenReport ? 'cursor-pointer' : 'cursor-default'} ${isRead ? 'text-gray-400 font-medium' : 'text-white font-bold'} ${canOpenReport ? 'group-hover:text-primary' : ''}`} onClick={() => {
+                            if (!isSelectionMode && canOpenReport) {
+                                markAsRead(report.id);
+                                window.open(`${API_HOST}${report.url}`, '_blank');
+                            }
+                        }}>
+                            {report.display_name || report.student_name}
+                        </h3>
+                        {!isSelectionMode && canOpenReport && (
+                            <button className="text-gray-600 hover:text-gray-400 opacity-0 group-hover:opacity-100 transition-opacity">
+                                <ExternalLink className="w-3.5 h-3.5" />
+                            </button>
+                        )}
+                    </div>
+                    <div className="flex items-center gap-4 text-xs text-gray-500 font-mono">
+                        <span className="flex items-center gap-1.5">
+                            <Calendar className="w-3.5 h-3.5" />
+                            {formatTimestamp(report.timestamp)}
+                        </span>
+                        <span className="w-1 h-1 bg-gray-700 rounded-full" />
+                        <div className="flex items-center gap-1.5">
+                            <span>ID: {report.id.substring(0, 8)}...</span>
+                            <button
+                                type="button"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    void copyReportId(report.id);
+                                }}
+                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors ${
+                                    copiedReportId === report.id
+                                        ? 'text-emerald-300 bg-emerald-500/15'
+                                        : 'text-gray-400 hover:text-white hover:bg-white/10'
+                                }`}
+                                title={copiedReportId === report.id ? 'Copied full ID' : 'Copy full ID'}
+                            >
+                                <Copy className="w-3 h-3" />
+                                {copiedReportId === report.id ? 'Copied' : 'Copy ID'}
+                            </button>
+                        </div>
+                    </div>
+                    {isFailedRow && (
+                        <div className="text-xs text-red-300 mt-2 line-clamp-1">
+                            {report.error || 'Job failed without detailed error message.'}
+                        </div>
+                    )}
+                </div>
+
+                <div className="flex items-center gap-4 w-48 shrink-0 justify-end">
+                    <div className="text-right hidden sm:block">
+                        <div className={`text-sm font-bold ${color}`}>{label}</div>
+                        <div className="text-[10px] text-gray-600 uppercase tracking-wider font-bold">Proficiency</div>
+                    </div>
+                    <CircularScore score={report.score} status={report.status} />
+                </div>
+
+                {!isSelectionMode && (canOpenReport || isFailedRow) && (
+                    <div className="flex items-center gap-2 pl-4 border-l border-white/5 ml-2" onClick={(e) => e.stopPropagation()}>
+                        {canOpenReport && (
+                            <button
+                                onClick={() => {
+                                    markAsRead(report.id);
+                                    window.open(`${API_HOST}${report.url}`, '_blank');
+                                }}
+                                className="p-2 text-gray-400 hover:text-white hover:bg-white/10 rounded-lg transition-all"
+                                title="View Report"
+                            >
+                                <TrendingUp className="w-4 h-4" />
+                            </button>
+                        )}
+
+                        <button
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                void handleRescore(report.id);
+                            }}
+                            disabled={isRescorePending || isApiDown}
+                            className="p-2 text-gray-600 hover:text-cyan-300 hover:bg-cyan-500/10 rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                            title={isApiDown ? 'API is down' : (isRescorePending ? 'Rescore request in progress' : 'Rescore (Clone & Rerun)')}
+                        >
+                            <RefreshCw className={`w-4 h-4 ${isRescorePending ? 'animate-spin text-cyan-300' : ''}`} />
+                        </button>
+
+                        {canOpenReport && (
+                            <button
+                                onClick={() => {
+                                    markAsRead(report.id);
+                                    window.open(`${API_HOST}${report.url}`, '_blank');
+                                }}
+                                className="p-2 text-gray-600 hover:text-primary hover:bg-primary/10 rounded-lg transition-all"
+                                title="Print / Export PDF"
+                            >
+                                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide lucide-printer"><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" /><path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6" /><rect x="6" y="14" width="12" height="8" rx="1" /></svg>
+                            </button>
+                        )}
+                    </div>
+                )}
             </div>
         );
     };
@@ -1073,10 +1286,10 @@ export default function HistoryPage() {
     };
 
     const handleSelectAll = () => {
-        if (selectedIds.size === paginatedReports.length && paginatedReports.length > 0) {
+        if (selectedIds.size === selectableReports.length && selectableReports.length > 0) {
             setSelectedIds(new Set());
         } else {
-            setSelectedIds(new Set(paginatedReports.map(r => r.id)));
+            setSelectedIds(new Set(selectableReports.map(r => r.id)));
         }
     };
 
@@ -1145,6 +1358,48 @@ export default function HistoryPage() {
         } catch (err) {
             console.error(err);
             setActionNotice({ type: 'error', title: 'Batch Delete', message: formatActionError('Batch Delete', err, 'Please retry') });
+        }
+    };
+
+    const handleScopeDelete = async () => {
+        if (isJobOnlyView || scopedDeleteIds.length === 0) return;
+
+        const confirmed = await requestConfirmation({
+            title: '范围删除',
+            message: `删除 ${deleteScopeSummary} 的 ${scopedDeleteIds.length} 份生成报告？${deleteScopeUploads ? ' 将同时删除原始音频。' : ' 默认仅删除生成报告。'}`,
+            confirmLabel: 'Delete',
+            tone: 'danger',
+        });
+        if (!confirmed) return;
+
+        try {
+            const response = await fetch(`${API_HOST}/api/reports/batch-delete`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids: scopedDeleteIds, delete_uploads: deleteScopeUploads }),
+            });
+
+            if (!response.ok) {
+                let detail = '';
+                try {
+                    const payload = await response.json();
+                    detail = String(payload?.detail || '').trim();
+                } catch {
+                    detail = '';
+                }
+                throw new Error(detail || `HTTP ${response.status}`);
+            }
+            await fetchReports();
+            await fetchUploadStorage();
+            setSelectedIds(new Set());
+            setActionNotice({
+                type: 'success',
+                title: '范围删除',
+                message: `已删除 ${deleteScopeSummary} 的 ${scopedDeleteIds.length} 份生成报告。${deleteScopeUploads ? ' 已同步删除原始音频。' : ''}`,
+            });
+        } catch (err) {
+            console.error(err);
+            setActionNotice({ type: 'error', title: '范围删除', message: formatActionError('范围删除', err, 'Please retry') });
         }
     };
 
@@ -1799,6 +2054,65 @@ export default function HistoryPage() {
                     Last 7 days
                 </button>
             </div>
+            {!isJobOnlyView && groupedReports.length > 0 && (
+                <div className="mb-6 rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                        <span className="text-xs font-bold uppercase tracking-wider text-red-300">删除范围</span>
+                        <select
+                            value={deleteScope}
+                            onChange={(e) => setDeleteScope(e.target.value as DeleteScopeValue)}
+                            className="h-9 rounded-lg border border-white/10 bg-[#1e1e24] px-3 text-sm text-gray-200 focus:outline-none focus:border-red-300/30"
+                        >
+                            <option value="class">按班级</option>
+                            <option value="grade">按年级</option>
+                            <option value="all">全部</option>
+                        </select>
+                        {deleteScope !== 'all' && (
+                            <select
+                                value={deleteScopeGrade}
+                                onChange={(e) => setDeleteScopeGrade(e.target.value)}
+                                className="h-9 rounded-lg border border-white/10 bg-[#1e1e24] px-3 text-sm text-gray-200 focus:outline-none focus:border-red-300/30"
+                            >
+                                {availableDeleteGrades.map((grade) => (
+                                    <option key={grade} value={grade}>{grade}</option>
+                                ))}
+                            </select>
+                        )}
+                        {deleteScope === 'class' && (
+                            <select
+                                value={deleteScopeClass}
+                                onChange={(e) => setDeleteScopeClass(e.target.value)}
+                                className="h-9 rounded-lg border border-white/10 bg-[#1e1e24] px-3 text-sm text-gray-200 focus:outline-none focus:border-red-300/30"
+                            >
+                                {availableDeleteClasses.map((className) => (
+                                    <option key={className} value={className}>{className}</option>
+                                ))}
+                            </select>
+                        )}
+                        <label className="inline-flex items-center gap-2 text-[11px] text-gray-400">
+                            <input
+                                type="checkbox"
+                                checked={deleteScopeUploads}
+                                onChange={(e) => setDeleteScopeUploads(e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-white/20 bg-white/5 text-red-400 focus:ring-red-400/50"
+                            />
+                            同时删除原始音频
+                        </label>
+                        <button
+                            onClick={handleScopeDelete}
+                            disabled={scopedDeleteIds.length === 0}
+                            className={`${headerPrimaryActionClass} min-w-[160px] bg-red-500/10 border border-red-400/20 text-red-200 hover:bg-red-500/20`}
+                            title="按范围批量删除生成报告"
+                        >
+                            <Trash2 className="w-4 h-4" />
+                            删除 {deleteScopeSummary}（{scopedDeleteIds.length}）
+                        </button>
+                    </div>
+                    <div className="mt-2 text-[11px] text-gray-500">
+                        默认仅删除生成报告；勾选后才会同步删除原始音频。
+                    </div>
+                </div>
+            )}
             {isRetryingFailedBatch && retryProgress.total > 0 && (
                 <div className="mb-6 rounded-xl border border-cyan-400/20 bg-cyan-500/10 px-4 py-3">
                     <div className="flex items-center justify-between text-xs mb-2">
@@ -1934,7 +2248,7 @@ export default function HistoryPage() {
                         Retry
                     </button>
                 </div>
-            ) : paginatedReports.length === 0 ? (
+            ) : visibleReportCount === 0 ? (
                 <div className="bg-[#1e1e24] border border-white/5 border-dashed rounded-2xl py-20 text-center">
                     <div className="bg-white/5 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4">
                         <History className="w-8 h-8 text-gray-600" />
@@ -1964,7 +2278,7 @@ export default function HistoryPage() {
                             <div className="flex items-center gap-3">
                                 <input
                                     type="checkbox"
-                                    checked={paginatedReports.length > 0 && selectedIds.size === paginatedReports.length}
+                                    checked={selectableReports.length > 0 && selectedIds.size === selectableReports.length}
                                     onChange={handleSelectAll}
                                     className="w-5 h-5 rounded border-gray-600 bg-gray-700 text-primary focus:ring-primary focus:ring-offset-gray-900 cursor-pointer"
                                 />
@@ -1977,141 +2291,55 @@ export default function HistoryPage() {
                     )}
 
                     <div className="divide-y divide-white/5">
-                        {paginatedReports.map((report) => {
-                            const { label, color } = getLevelInfo(report.score, report.status);
-                            const isSelected = selectedIds.has(report.id);
-                            const canOpenReport = !report.status;
-                            const isFailedRow = report.status === 'failed';
-                            const isRead = canOpenReport && readReportIds.has(report.id);
-                            const isRescorePending = rescorePendingIds.has(report.id);
-
+                        {groupedReports.map((gradeGroup) => {
+                            const gradeExpanded = isGradeExpanded(gradeGroup.gradeName);
+                            const gradeCount = gradeGroup.classes.reduce((sum, classGroup) => sum + classGroup.reports.length, 0);
                             return (
-                                <div
-                                    key={report.id}
-                                    className={`p-6 flex items-center gap-6 transition-colors group ${isSelected ? 'bg-primary/5' : 'hover:bg-white/[0.02]'} ${isSelectionMode ? 'cursor-pointer' : ''}`}
-                                    onClick={() => isSelectionMode && handleToggleSelect(report.id)}
-                                >
-                                    {/* Checkbox (Conditional) */}
-                                    {isSelectionMode && (
-                                        <div className="shrink-0 animate-in fade-in zoom-in duration-200">
-                                            <input
-                                                type="checkbox"
-                                                checked={isSelected}
-                                                onChange={() => handleToggleSelect(report.id)}
-                                                className="w-5 h-5 rounded border-gray-600 bg-gray-700 text-primary focus:ring-primary focus:ring-offset-gray-900 cursor-pointer pointer-events-none" // pointer-events-none to let parent click handle it
-                                            />
-                                        </div>
-                                    )}
-
-                                    {/* Status Dot (Unread Indicator) */}
-                                    <div className="w-2.5 h-2.5 shrink-0 flex items-center justify-center">
-                                        {canOpenReport && !isRead && (
-                                            <div className="w-2.5 h-2.5 rounded-full bg-green-500 shadow-[0_0_10px_rgba(34,197,94,0.5)] animate-pulse" title="Unread" />
-                                        )}
-                                    </div>
-
-                                    {/* Main Info */}
-                                    <div className="flex-1 min-w-0">
-                                        <div className="flex items-center gap-2 mb-1">
-                                            <h3 className={`text-lg transition-colors ${canOpenReport ? 'cursor-pointer' : 'cursor-default'} ${isRead ? 'text-gray-400 font-medium' : 'text-white font-bold'} ${canOpenReport ? 'group-hover:text-primary' : ''}`} onClick={() => {
-                                                if (!isSelectionMode && canOpenReport) {
-                                                    markAsRead(report.id);
-                                                    window.open(`${API_HOST}${report.url}`, '_blank');
-                                                }
-                                            }}>
-                                                {report.display_name || report.student_name}
-                                            </h3>
-                                            {!isSelectionMode && canOpenReport && (
-                                                <button className="text-gray-600 hover:text-gray-400 opacity-0 group-hover:opacity-100 transition-opacity">
-                                                    <ExternalLink className="w-3.5 h-3.5" />
-                                                </button>
-                                            )}
-                                        </div>
-                                        <div className="flex items-center gap-4 text-xs text-gray-500 font-mono">
-                                            <span className="flex items-center gap-1.5">
-                                                <Calendar className="w-3.5 h-3.5" />
-                                                {formatTimestamp(report.timestamp)}
-                                            </span>
-                                            <span className="w-1 h-1 bg-gray-700 rounded-full" />
-                                            <div className="flex items-center gap-1.5">
-                                                <span>ID: {report.id.substring(0, 8)}...</span>
-                                                <button
-                                                    type="button"
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        void copyReportId(report.id);
-                                                    }}
-                                                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors ${
-                                                        copiedReportId === report.id
-                                                            ? 'text-emerald-300 bg-emerald-500/15'
-                                                            : 'text-gray-400 hover:text-white hover:bg-white/10'
-                                                    }`}
-                                                    title={copiedReportId === report.id ? 'Copied full ID' : 'Copy full ID'}
-                                                >
-                                                    <Copy className="w-3 h-3" />
-                                                    {copiedReportId === report.id ? 'Copied' : 'Copy ID'}
-                                                </button>
+                                <div key={gradeGroup.gradeName} className="bg-transparent">
+                                    <button
+                                        type="button"
+                                        onClick={() => toggleGradeExpanded(gradeGroup.gradeName)}
+                                        className="flex w-full items-center justify-between gap-4 border-b border-white/5 bg-white/[0.02] px-6 py-4 text-left transition-colors hover:bg-white/[0.04]"
+                                    >
+                                        <div className="flex items-center gap-3">
+                                            {gradeExpanded ? <ChevronDown className="h-4 w-4 text-gray-400" /> : <ChevronRight className="h-4 w-4 text-gray-400" />}
+                                            <div>
+                                                <div className="text-[11px] uppercase tracking-[0.2em] text-gray-500">年级</div>
+                                                <div className="text-sm font-bold text-white">{gradeGroup.gradeName}</div>
                                             </div>
                                         </div>
-                                        {isFailedRow && (
-                                            <div className="text-xs text-red-300 mt-2 line-clamp-1">
-                                                {report.error || 'Job failed without detailed error message.'}
-                                            </div>
-                                        )}
-                                    </div>
+                                        <div className="text-xs font-medium text-gray-400">{`\u5171 ${gradeCount} \u4efd`}</div>
+                                    </button>
 
-                                    {/* Score & Level */}
-                                    <div className="flex items-center gap-4 w-48 shrink-0 justify-end">
-                                        <div className="text-right hidden sm:block">
-                                            <div className={`text-sm font-bold ${color}`}>{label}</div>
-                                            <div className="text-[10px] text-gray-600 uppercase tracking-wider font-bold">Proficiency</div>
-                                        </div>
-                                        <CircularScore score={report.score} status={report.status} />
-                                    </div>
+                                    {gradeExpanded && (
+                                        <div className="divide-y divide-white/5">
+                                            {gradeGroup.classes.map((classGroup) => {
+                                                const classExpanded = isClassExpanded(gradeGroup.gradeName, classGroup.className);
+                                                return (
+                                                    <div key={`${gradeGroup.gradeName}-${classGroup.className}`}>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => toggleClassExpanded(gradeGroup.gradeName, classGroup.className)}
+                                                            className="flex w-full items-center justify-between gap-4 bg-white/[0.015] px-8 py-3 text-left transition-colors hover:bg-white/[0.03]"
+                                                        >
+                                                            <div className="flex items-center gap-3">
+                                                                {classExpanded ? <ChevronDown className="h-4 w-4 text-gray-500" /> : <ChevronRight className="h-4 w-4 text-gray-500" />}
+                                                                <div>
+                                                                    <div className="text-[11px] uppercase tracking-[0.2em] text-gray-600">班级</div>
+                                                                    <div className="text-sm font-semibold text-gray-100">{classGroup.className}</div>
+                                                                </div>
+                                                            </div>
+                                                            <div className="text-xs font-medium text-gray-500">{`\u5171 ${classGroup.reports.length} \u4efd`}</div>
+                                                        </button>
 
-                                    {/* Actions (Only visible when NOT in selection mode) */}
-                                    {!isSelectionMode && (canOpenReport || isFailedRow) && (
-                                        <div className="flex items-center gap-2 pl-4 border-l border-white/5 ml-2" onClick={(e) => e.stopPropagation()}>
-                                            {canOpenReport && (
-                                                <button
-                                                    onClick={() => {
-                                                        markAsRead(report.id);
-                                                        window.open(`${API_HOST}${report.url}`, '_blank');
-                                                    }}
-                                                    className="p-2 text-gray-400 hover:text-white hover:bg-white/10 rounded-lg transition-all"
-                                                    title="View Report"
-                                                >
-                                                    <TrendingUp className="w-4 h-4" />
-                                                </button>
-                                            )}
-
-                                            {/* Rescore (Clone & Re-run) */}
-                                            <button
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    void handleRescore(report.id);
-                                                }}
-                                                disabled={isRescorePending || isApiDown}
-                                                className="p-2 text-gray-600 hover:text-cyan-300 hover:bg-cyan-500/10 rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-                                                title={isApiDown ? 'API is down' : (isRescorePending ? 'Rescore request in progress' : 'Rescore (Clone & Rerun)')}
-                                            >
-                                                <RefreshCw className={`w-4 h-4 ${isRescorePending ? 'animate-spin text-cyan-300' : ''}`} />
-                                            </button>
-
-                                            {/* Print / Export PDF */}
-                                            {canOpenReport && (
-                                                <button
-                                                    onClick={() => {
-                                                        markAsRead(report.id);
-                                                        window.open(`${API_HOST}${report.url}`, '_blank');
-                                                    }}
-                                                    className="p-2 text-gray-600 hover:text-primary hover:bg-primary/10 rounded-lg transition-all"
-                                                    title="Print / Export PDF"
-                                                >
-                                                    {/* Use Printer Icon */}
-                                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide lucide-printer"><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" /><path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6" /><rect x="6" y="14" width="12" height="8" rx="1" /></svg>
-                                                </button>
-                                            )}
+                                                        {classExpanded && (
+                                                            <div className="divide-y divide-white/5">
+                                                                {classGroup.reports.map((report) => renderHistoryRow(report))}
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                );
+                                            })}
                                         </div>
                                     )}
                                 </div>
@@ -2129,32 +2357,11 @@ export default function HistoryPage() {
                                 </>
                             ) : (
                                 <>
-                                    Showing <span className="text-gray-300">{reportTotal === 0 ? 0 : Math.min(reportTotal, (currentPage - 1) * itemsPerPage + 1)}</span> to <span className="text-gray-300">{Math.min(reportTotal, currentPage * itemsPerPage)}</span> of <span className="text-gray-300">{reportTotal}</span> entries
-                                    {statusFilter === 'all' && currentPage === 1 && activeJobsOnTop > 0 ? <span className="text-cyan-300"> + {activeJobsOnTop} active</span> : null}
+                                    Showing <span className="text-gray-300">{visibleReportCount}</span> filtered report(s)
+                                    {statusFilter === 'all' && activeJobsOnTop > 0 ? <span className="text-cyan-300"> + {activeJobsOnTop} active</span> : null}
                                 </>
                             )}
                         </div>
-                        {usesReportPagination && (
-                            <div className="flex items-center gap-2">
-                            <button
-                                onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
-                                disabled={currentPage === 1}
-                                className="px-3 py-1.5 text-xs font-bold text-gray-400 bg-white/5 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                            >
-                                Previous
-                            </button>
-                            <span className="text-xs font-mono text-gray-500 px-2">
-                                Page {currentPage} / {totalPages || 1}
-                            </span>
-                            <button
-                                onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
-                                disabled={currentPage === totalPages}
-                                className="px-3 py-1.5 text-xs font-bold text-gray-400 bg-white/5 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                            >
-                                Next
-                            </button>
-                            </div>
-                        )}
                     </div>
                 </div>
             )}

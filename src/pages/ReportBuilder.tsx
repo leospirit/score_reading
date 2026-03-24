@@ -1,4 +1,4 @@
-﻿import { useState, useEffect, useCallback, useMemo, useRef, type ChangeEvent } from 'react';
+﻿import { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect, type ChangeEvent, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { GripVertical, Check, X, Plus, Eye } from 'lucide-react';
 import JSZip, { type JSZipObject } from 'jszip';
@@ -15,15 +15,17 @@ interface ModuleConfig {
 }
 
 const AVAILABLE_MODULES: ModuleConfig[] = [
-    { id: 'score_overview', name: '总分概览', icon: '📊', description: '圆环图 + 四维分数', isDefault: true },
-    { id: 'text_highlight', name: '朗读对照', icon: '📉', description: '带颜色标注的朗读文本', isDefault: true },
-    { id: 'pronunciation_diagnosis', name: '发音诊断', icon: '🎯', description: '弱读词及音素问题', isDefault: true },
-    { id: 'ai_feedback', name: '综合反馈', icon: '👩‍🏫', description: '基于事实的表扬与建议', isDefault: true },
-    { id: 'fluency_analysis', name: '流利度分析', icon: '〰️', description: '停顿/语速/迟疑', isDefault: false },
-    { id: 'intonation_analysis', name: '语调分析', icon: '🗣️', description: '重音与节奏可视化', isDefault: false },
-    { id: 'completeness', name: '完整度分析', icon: '📝', description: '漏词统计', isDefault: false },
-    { id: 'hesitation', name: '迟疑分析', icon: '⏱️', description: '填充词与长停顿', isDefault: false },
+    { id: 'score_overview', name: '总分概览', icon: '??', description: '圆环图 + 四维分数', isDefault: true },
+    { id: 'text_highlight', name: '朗读对照', icon: '??', description: '带颜色标注的朗读文本', isDefault: true },
+    { id: 'pronunciation_diagnosis', name: '发音诊断', icon: '??', description: '弱读词及音素问题', isDefault: true },
+    { id: 'ai_feedback', name: '综合反馈', icon: '?????', description: '基于事实的表扬与建议', isDefault: true },
+    { id: 'fluency_analysis', name: '流利度分析', icon: '??', description: '停顿/语速/迟疑', isDefault: false },
+    { id: 'intonation_analysis', name: '语调分析', icon: '???', description: '重音与节奏可视化', isDefault: false },
+    { id: 'completeness', name: '完整度分析', icon: '??', description: '漏词统计', isDefault: false },
+    { id: 'hesitation', name: '迟疑分析', icon: '??', description: '填充词与长停顿', isDefault: false },
 ];
+
+const DEFAULT_EXPORT_MODULE_IDS = ['score_overview', 'text_highlight', 'pronunciation_diagnosis', 'ai_feedback'];
 
 // 鍩轰簬瀹為檯 JSON 缁撴瀯鐨勬帴鍙ｅ畾涔?
 interface ReportData {
@@ -150,6 +152,15 @@ interface ReportData {
     };
 }
 
+type ReportListItem = {
+    id: string;
+    student_name: string;
+    score: number;
+    display_name?: string;
+    original_filename?: string;
+    timestamp?: number;
+};
+
 type FeedbackPhraseCategory = 'praise' | 'issue' | 'advice' | 'encourage';
 type TeacherPhraseItem = {
     id: string;
@@ -178,6 +189,8 @@ type ActionNotice = {
     detail?: string;
     copyValue?: string;
     copyLabel?: string;
+    openValue?: string;
+    openLabel?: string;
 };
 type DetachedExportStage = {
     stage: HTMLDivElement;
@@ -205,6 +218,8 @@ type ImportedTemplateManifest = {
         bottom?: string;
     };
 };
+type PronunciationChipSeverity = 'high' | 'medium' | 'low';
+type ReportDensityMode = 'normal' | 'sparse';
 
 const CAPTURE_TEMPLATE_LABEL: Record<CaptureTemplate, string> = {
     classic: '经典白底',
@@ -216,6 +231,77 @@ const CAPTURE_TEMPLATE_LABEL: Record<CaptureTemplate, string> = {
     imported: '导入模板',
 };
 const CAPTURE_TEMPLATE_STORAGE_KEY = 'score_reading.capture_template';
+const PRONUNCIATION_CHIP_TONE_CLASS: Record<PronunciationChipSeverity, string> = {
+    high: 'pronunciation-focus-chip-high border border-rose-200 bg-gradient-to-r from-rose-50 via-white to-amber-50',
+    medium: 'pronunciation-focus-chip-medium border border-amber-200 bg-gradient-to-r from-amber-50 via-white to-yellow-50',
+    low: 'pronunciation-focus-chip-low border border-sky-200 bg-gradient-to-r from-sky-50 via-white to-cyan-50',
+};
+
+const PRONUNCIATION_WORD_TONE_CLASS: Record<PronunciationChipSeverity, string> = {
+    high: 'bg-rose-100 text-rose-700',
+    medium: 'bg-amber-100 text-amber-700',
+    low: 'bg-sky-100 text-sky-700',
+};
+
+type ReportSectionTone = 'indigo' | 'emerald' | 'amber' | 'rose' | 'slate' | 'violet';
+
+const REPORT_SECTION_TONE_CLASS: Record<ReportSectionTone, string> = {
+    indigo: 'from-indigo-400 via-blue-400 to-cyan-300',
+    emerald: 'from-emerald-400 via-green-400 to-lime-300',
+    amber: 'from-amber-400 via-orange-400 to-yellow-300',
+    rose: 'from-rose-400 via-pink-400 to-amber-300',
+    slate: 'from-slate-400 via-slate-500 to-slate-300',
+    violet: 'from-violet-400 via-fuchsia-400 to-purple-300',
+};
+
+type ReportSectionHeaderProps = {
+    title: string;
+    tone?: ReportSectionTone;
+    meta?: ReactNode;
+    className?: string;
+};
+
+function ReportSectionHeader({ title, tone = 'slate', meta, className = '' }: ReportSectionHeaderProps) {
+    return (
+        <div className={`report-section-header mb-3 flex items-start justify-between gap-3 ${className}`.trim()}>
+            <div className="min-w-0 flex items-center gap-2.5">
+                <span
+                    className={`report-section-header-marker mt-0.5 h-6 w-1.5 shrink-0 rounded-full bg-gradient-to-b ${REPORT_SECTION_TONE_CLASS[tone]}`}
+                ></span>
+                <div className="min-w-0">
+                    <h3 className="text-[15px] font-semibold tracking-[0.01em] text-slate-900">{title}</h3>
+                </div>
+            </div>
+            {meta ? <div className="report-section-header-meta flex shrink-0 flex-wrap items-center justify-end gap-2">{meta}</div> : null}
+        </div>
+    );
+}
+
+type ReportSectionSubtitleProps = {
+    children: ReactNode;
+    className?: string;
+};
+
+function ReportSectionSubtitle({ children, className = '' }: ReportSectionSubtitleProps) {
+    return (
+        <div className={`report-section-subtitle text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-400 ${className}`.trim()}>
+            {children}
+        </div>
+    );
+}
+
+type ReportSectionBodyStackProps = {
+    children: ReactNode;
+    className?: string;
+};
+
+function ReportSectionBodyStack({ children, className = '' }: ReportSectionBodyStackProps) {
+    return (
+        <div className={`report-section-body-stack space-y-3 ${className}`.trim()}>
+            {children}
+        </div>
+    );
+}
 
 function isCaptureTemplate(raw: unknown): raw is CaptureTemplate {
     if (typeof raw !== 'string') return false;
@@ -295,6 +381,24 @@ function selectorSubmissionId(value: string | null | undefined): string {
     return raw.slice(0, 20);
 }
 
+function parseClassNameFromReportItem(report?: Partial<ReportListItem> | null): string {
+    const candidates = [
+        String(report?.display_name || '').trim(),
+        String(report?.original_filename || '').replace(/\.[^.]+$/, '').trim(),
+        String(report?.student_name || '').trim(),
+    ];
+    for (const candidate of candidates) {
+        const match = candidate.match(/([一二三四五六]年级\d+班)/);
+        if (match?.[1]) return match[1];
+    }
+    return '';
+}
+
+function parseGradeNameFromClassName(className: string): string {
+    const match = String(className || '').match(/([一二三四五六]年级)/);
+    return match?.[1] || '';
+}
+
 function buildIntegratedFeedbackText(integrated: ReportData['engine_raw']['integrated_feedback'] | undefined): string {
     if (!integrated) return '';
     const lines: string[] = [];
@@ -345,6 +449,7 @@ const FEEDBACK_PHRASE_CHIP_CLASS: Record<FeedbackPhraseCategory, string> = {
     encourage: 'border-sky-300 text-sky-700 bg-sky-50 hover:bg-sky-100',
 };
 const EXPORT_A4_WIDTH_PX = 1240;
+const EXPORT_A4_PRINTABLE_HEIGHT_PX = Math.ceil(EXPORT_A4_WIDTH_PX * (281 / 194));
 const EXPORT_PIXEL_RATIO = 2;
 const BATCH_EXPORT_REQUEST_CHUNK_SIZE = 8;
 const TEMPLATE_ZIP_MAX_MB = 20;
@@ -635,11 +740,33 @@ const waitForNextFrame = async (): Promise<void> => {
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 };
 
+function getReportDensityMode({
+    readingLineCount,
+    focusItemCount,
+    feedbackLength,
+    visibleModuleCount,
+}: {
+    readingLineCount: number;
+    focusItemCount: number;
+    feedbackLength: number;
+    visibleModuleCount: number;
+}): ReportDensityMode {
+    const sparseSignals = [
+        readingLineCount <= 5,
+        focusItemCount <= 4,
+        feedbackLength <= 90,
+        visibleModuleCount <= 4,
+    ];
+    const sparseHitCount = sparseSignals.filter(Boolean).length;
+    return sparseHitCount >= 3 ? 'sparse' : 'normal';
+}
+
 const createDetachedExportStage = (
     sourceNode: HTMLDivElement,
     widthPx: number,
     templateStyle: { backgroundColor: string; style: Record<string, string> },
 ): DetachedExportStage => {
+    const stageHeightPx = EXPORT_A4_PRINTABLE_HEIGHT_PX;
     const stage = document.createElement('div');
     stage.setAttribute('data-export-stage', 'report-builder');
     Object.assign(stage.style, {
@@ -647,6 +774,8 @@ const createDetachedExportStage = (
         left: '-20000px',
         top: '0',
         width: `${widthPx}px`,
+        height: `${stageHeightPx}px`,
+        minHeight: `${stageHeightPx}px`,
         margin: '0',
         padding: '0',
         zIndex: '-1',
@@ -664,6 +793,8 @@ const createDetachedExportStage = (
         width: `${widthPx}px`,
         maxWidth: `${widthPx}px`,
         minWidth: `${widthPx}px`,
+        height: `${stageHeightPx}px`,
+        minHeight: `${stageHeightPx}px`,
         margin: '0 auto',
         transform: 'none',
         boxSizing: 'border-box',
@@ -681,6 +812,16 @@ const createDetachedExportStage = (
             node.textContent = sanitizeExportFeedbackText(node.textContent || '');
         }
     });
+
+    const contentSurface = clonedReport.querySelector('.report-content-surface') as HTMLDivElement | null;
+    if (contentSurface) {
+        const verticalPaddingPx = Number.parseFloat(String(templateStyle.style.padding || '0')) * 2 || 0;
+        const contentMinHeightPx = Math.max(0, stageHeightPx - verticalPaddingPx);
+        Object.assign(contentSurface.style, {
+            minHeight: `${contentMinHeightPx}px`,
+            height: `${contentMinHeightPx}px`,
+        });
+    }
 
     stage.appendChild(clonedReport);
     document.body.appendChild(stage);
@@ -1050,13 +1191,14 @@ export default function ReportBuilder() {
     const [searchParams] = useSearchParams();
     const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
     const [reportData, setReportData] = useState<ReportData | null>(null);
-    const [reports, setReports] = useState<Array<{ id: string; student_name: string; score: number }>>([]);
+    const [reports, setReports] = useState<ReportListItem[]>([]);
     const [selectedModules, setSelectedModules] = useState<string[]>(
         AVAILABLE_MODULES.filter(m => m.isDefault).map(m => m.id)
     );
     const [draggedModule, setDraggedModule] = useState<string | null>(null);
     const [isCapturing, setIsCapturing] = useState(false);
     const [singleExportStatus, setSingleExportStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+    const [localSaveStatus, setLocalSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
     const [captureTemplate, setCaptureTemplate] = useState<CaptureTemplate>(() => readCaptureTemplateFromStorage());
     const [importedTemplate, setImportedTemplate] = useState<ImportedTemplateAssets | null>(null);
     const [scoreViewMode, setScoreViewMode] = useState<'score' | 'grade'>(() => readScoreViewModeFromStorage());
@@ -1064,11 +1206,15 @@ export default function ReportBuilder() {
 
     // 鎵归噺鐢熸垚鐩稿叧鐘舵€?
     const [selectedReportIds, setSelectedReportIds] = useState<Set<string>>(new Set());
+    const [batchExportScope, setBatchExportScope] = useState<'all' | 'grade' | 'class'>('all');
+    const [selectedExportGrade, setSelectedExportGrade] = useState('');
+    const [selectedExportClass, setSelectedExportClass] = useState('');
     const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0, name: '' });
     const [batchExportStatus, setBatchExportStatus] = useState<'idle' | 'saving' | 'saved' | 'partial' | 'error'>('idle');
     const [batchExportSavedCount, setBatchExportSavedCount] = useState(0);
     const [actionNotice, setActionNotice] = useState<ActionNotice | null>(null);
     const [noticeCopyState, setNoticeCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+    const [noticeOpenState, setNoticeOpenState] = useState<'idle' | 'opening' | 'opened' | 'failed'>('idle');
     const [isEditingFeedback, setIsEditingFeedback] = useState(false);
     const [feedbackDraft, setFeedbackDraft] = useState('');
     const [isSavingFeedback, setIsSavingFeedback] = useState(false);
@@ -1080,10 +1226,12 @@ export default function ReportBuilder() {
     const [newTeacherPhraseCategory, setNewTeacherPhraseCategory] = useState<FeedbackPhraseCategory>('praise');
 
     const reportRef = useRef<HTMLDivElement>(null);
+    const reportBodyRef = useRef<HTMLDivElement | null>(null);
     const templateZipInputRef = useRef<HTMLInputElement>(null);
     const templateImageInputRef = useRef<HTMLInputElement>(null);
     const templateSingleImageInputRef = useRef<HTMLInputElement>(null);
     const feedbackEditorRef = useRef<HTMLTextAreaElement>(null);
+    const [measuredContentFillRatio, setMeasuredContentFillRatio] = useState<number | null>(null);
     const fetchWithTimeout = useCallback(async (
         input: RequestInfo | URL,
         init?: RequestInit,
@@ -1108,6 +1256,52 @@ export default function ReportBuilder() {
             window.clearTimeout(timer);
         }
     }, [REQUEST_TIMEOUT_MS]);
+
+    const reportsWithClassMeta = useMemo(() => (
+        reports.map((report) => {
+            const class_name = parseClassNameFromReportItem(report);
+            const grade_name = parseGradeNameFromClassName(class_name);
+            return { ...report, class_name, grade_name };
+        })
+    ), [reports]);
+
+    const availableGrades = useMemo(() => (
+        Array.from(new Set(reportsWithClassMeta.map((report) => report.grade_name).filter(Boolean))).sort()
+    ), [reportsWithClassMeta]);
+
+    const availableClasses = useMemo(() => (
+        Array.from(new Set(reportsWithClassMeta.map((report) => report.class_name).filter(Boolean))).sort()
+    ), [reportsWithClassMeta]);
+
+    const batchExportTargetReports = useMemo(() => {
+        if (batchExportScope === 'grade') {
+            return reportsWithClassMeta
+                .filter((report) => report.grade_name && report.grade_name === selectedExportGrade);
+        }
+        if (batchExportScope === 'class') {
+            return reportsWithClassMeta
+                .filter((report) => report.class_name && report.class_name === selectedExportClass);
+        }
+        return reportsWithClassMeta;
+    }, [batchExportScope, reportsWithClassMeta, selectedExportClass, selectedExportGrade]);
+
+    const batchExportTargetIds = useMemo(() => (
+        batchExportTargetReports.map((report) => report.id)
+    ), [batchExportTargetReports]);
+
+    const batchExportScopeSummary = useMemo(() => {
+        if (batchExportScope === 'grade') {
+            const classCount = new Set(
+                batchExportTargetReports.map((report) => report.class_name).filter(Boolean),
+            ).size;
+            if (!selectedExportGrade) return '按年级';
+            return classCount > 0 ? `${selectedExportGrade}（${classCount}个班）` : selectedExportGrade;
+        }
+        if (batchExportScope === 'class') {
+            return selectedExportClass || '按班级';
+        }
+        return '全部';
+    }, [batchExportScope, batchExportTargetReports, selectedExportClass, selectedExportGrade]);
 
     const lowConfidenceTimeline = useMemo(() => {
         if (!reportData) return false;
@@ -1318,18 +1512,21 @@ export default function ReportBuilder() {
             ? reportData.alignment.phonemes
             : [];
         const okThreshold = 85;
+        const mediumThreshold = 70;
 
         return focusWords
             .map((rawWord) => {
                 const word = String(rawWord || '').trim();
                 const focusTokens = new Set(extractNormalizedWordTokens(word));
                 const seenPhonemes = new Set<string>();
-                const phonemes = phonemeRows
+                const matchedRows = phonemeRows
                     .filter((row) => {
                         const inWordTokens = extractNormalizedWordTokens(row?.in_word || '');
                         return inWordTokens.some((token) => focusTokens.has(token));
                     })
-                    .sort((left, right) => Number(left?.score ?? 999) - Number(right?.score ?? 999))
+                    .sort((left, right) => Number(left?.score ?? 999) - Number(right?.score ?? 999));
+
+                const phonemes = matchedRows
                     .flatMap((row) => {
                         const token = normalizePhonemeToken(row?.phoneme || '');
                         const tag = String(row?.tag || '').trim().toLowerCase();
@@ -1341,10 +1538,102 @@ export default function ReportBuilder() {
                     })
                     .slice(0, 3);
 
-                return { word, phonemes };
+                const weakestScore = matchedRows.reduce((min, row) => {
+                    const score = Number(row?.score ?? 999);
+                    return Number.isFinite(score) ? Math.min(min, score) : min;
+                }, 999);
+                const severity: PronunciationChipSeverity = !Number.isFinite(weakestScore) || weakestScore >= okThreshold
+                    ? 'low'
+                    : weakestScore >= mediumThreshold
+                        ? 'medium'
+                        : 'high';
+
+                return { word, phonemes, severity };
             })
             .filter((item) => item.word);
     }, [reportData]);
+    const heuristicReportDensityMode = useMemo<ReportDensityMode>(() => {
+        const readingText = String(reportData?.script_text || reportData?.engine_raw?.detected_transcript || '').trim();
+        const readingLineCount = readingText
+            ? readingText.split(/\r?\n+/).map((line) => line.trim()).filter(Boolean).length
+            : Math.max(1, Math.ceil((reportData?.alignment?.words?.length || 0) / 12));
+        const focusItemCount = focusWordPhonemePairs.length;
+        const feedbackLength = String(activeIntegratedFeedbackText || '').replace(/\s+/g, '').length;
+        return getReportDensityMode({
+            readingLineCount,
+            focusItemCount,
+            feedbackLength,
+            visibleModuleCount: selectedModules.length,
+        });
+    }, [activeIntegratedFeedbackText, focusWordPhonemePairs.length, reportData?.alignment?.words?.length, reportData?.engine_raw?.detected_transcript, reportData?.script_text, selectedModules.length]);
+    useLayoutEffect(() => {
+        if (!reportData || !reportRef.current || !reportBodyRef.current) {
+            setMeasuredContentFillRatio(null);
+            return;
+        }
+        let rafId = requestAnimationFrame(() => {
+            if (!reportRef.current || !reportBodyRef.current) return;
+            const printableHeightPx = reportRef.current.clientWidth * (281 / 194);
+            const contentHeightPx = reportBodyRef.current.scrollHeight;
+            if (!printableHeightPx || !contentHeightPx) {
+                setMeasuredContentFillRatio(null);
+                return;
+            }
+            setMeasuredContentFillRatio(contentHeightPx / printableHeightPx);
+        });
+        return () => cancelAnimationFrame(rafId);
+    }, [activeIntegratedFeedbackText, captureTemplate, focusWordPhonemePairs.length, importedTemplate?.contentPaddingPx, reportData, selectedModules]);
+    const reportDensityMode = useMemo<ReportDensityMode>(() => {
+        if (measuredContentFillRatio !== null && measuredContentFillRatio < 0.93) return 'sparse';
+        return heuristicReportDensityMode;
+    }, [heuristicReportDensityMode, measuredContentFillRatio]);
+    const isDefaultExportLayout = useMemo(
+        () =>
+            selectedModules.length === DEFAULT_EXPORT_MODULE_IDS.length &&
+            selectedModules.every((moduleId) => DEFAULT_EXPORT_MODULE_IDS.includes(moduleId)),
+        [selectedModules],
+    );
+    const reportBodySpacingClass = reportDensityMode === 'sparse' ? 'space-y-6' : 'space-y-4';
+    const defaultExportSurfaceClass = isDefaultExportLayout ? 'default-export-surface min-h-full pb-2' : '';
+    const defaultExportBodySpacingClass = isDefaultExportLayout ? 'default-export-body space-y-8' : reportBodySpacingClass;
+    const reportHeaderPaddingClass = reportDensityMode === 'sparse' ? 'pb-5' : 'pb-3';
+    const reportHeaderTitleClass = reportDensityMode === 'sparse' ? 'text-[24px]' : 'text-xl';
+    const reportHeaderMetaClass = reportDensityMode === 'sparse' ? 'mt-2 text-[15px]' : 'mt-1 text-sm';
+    const scoreOverviewSectionClass = reportDensityMode === 'sparse' ? 'min-h-[248px]' : '';
+    const scoreOverviewShellClass = reportDensityMode === 'sparse' ? 'gap-5 print:gap-4' : 'gap-3 print:gap-2';
+    const scoreOverviewCardClass = reportDensityMode === 'sparse' ? 'rounded-[18px] px-4 py-3.5' : 'rounded-xl px-3 py-2.5';
+    const scoreOverviewCoreClass = reportDensityMode === 'sparse' ? 'h-[164px] w-[164px] print:h-[150px] print:w-[150px]' : 'h-32 w-32 print:h-28 print:w-28';
+    const defaultExportOverviewSectionClass = isDefaultExportLayout ? 'default-export-score-overview min-h-[300px] px-5.5 py-5.5' : '';
+    const defaultExportOverviewShellClass = isDefaultExportLayout ? 'gap-8 print:gap-6' : scoreOverviewShellClass;
+    const defaultExportOverviewCardClass = isDefaultExportLayout ? 'rounded-[24px] px-5 py-5.5' : scoreOverviewCardClass;
+    const defaultExportOverviewCoreClass = isDefaultExportLayout ? 'h-[198px] w-[198px] print:h-[184px] print:w-[184px]' : scoreOverviewCoreClass;
+    const defaultExportOverviewLabelClass = isDefaultExportLayout ? 'text-[12px] tracking-[0.12em]' : 'text-[11px] tracking-wide';
+    const defaultExportOverviewMetricScoreClass = isDefaultExportLayout ? 'mt-1.5 text-[22px] print:text-[20px]' : 'mt-1 text-lg print:text-base';
+    const defaultExportOverallScoreClass = isDefaultExportLayout
+        ? (scoreViewMode === 'grade' ? 'text-[34px] print:text-[30px]' : 'text-[44px] print:text-[38px]')
+        : (scoreViewMode === 'grade' ? 'text-2xl' : 'text-3xl');
+    const defaultExportOverallLabelClass = isDefaultExportLayout
+        ? 'text-[11px] font-medium leading-none tracking-[0.06em] text-gray-500 whitespace-nowrap'
+        : 'text-[10px] font-medium leading-none tracking-normal text-gray-500 whitespace-nowrap';
+    const readingSectionClass = reportDensityMode === 'sparse' ? 'min-h-[210px]' : '';
+    const readingTextClass = reportDensityMode === 'sparse' ? 'text-[15px] leading-[2.15]' : 'text-sm leading-loose';
+    const defaultExportReadingSectionClass = isDefaultExportLayout ? 'default-export-reading min-h-[452px] px-6.5 py-6.5' : '';
+    const defaultExportReadingTextClass = isDefaultExportLayout ? 'text-[19px] leading-[2.38]' : readingTextClass;
+    const pronunciationChipWrapClass = reportDensityMode === 'sparse' ? 'mt-3 gap-2.5' : 'mt-1 gap-1.5';
+    const pronunciationChipItemClass = reportDensityMode === 'sparse' ? 'gap-2 rounded-full px-4 py-2.5' : 'gap-1.5 rounded-full px-3 py-1.5';
+    const defaultExportPronunciationSectionClass = isDefaultExportLayout ? 'default-export-pronunciation px-5.5 py-5' : '';
+    const defaultExportPronunciationWrapClass = isDefaultExportLayout ? 'mt-2.5 gap-3' : pronunciationChipWrapClass;
+    const defaultExportPronunciationItemClass = isDefaultExportLayout ? 'gap-2 rounded-full px-4.5 py-2.5' : pronunciationChipItemClass;
+    const feedbackSectionClass = reportDensityMode === 'sparse' ? 'min-h-[190px] flex flex-col justify-between' : '';
+    const feedbackBodyStackClass = reportDensityMode === 'sparse' ? 'space-y-4' : 'space-y-2.5';
+    const feedbackTextClass = reportDensityMode === 'sparse'
+        ? 'rounded-[16px] border border-gray-100 bg-white/80 px-4.5 py-3.5 text-[16px] leading-8 text-gray-700 whitespace-pre-line'
+        : 'text-sm text-gray-700 whitespace-pre-line';
+    const defaultExportFeedbackSectionClass = isDefaultExportLayout ? 'default-export-feedback min-h-[372px] px-6.5 py-6.5' : '';
+    const defaultExportFeedbackBodyStackClass = isDefaultExportLayout ? 'space-y-3.5' : feedbackBodyStackClass;
+    const defaultExportFeedbackTextClass = isDefaultExportLayout
+        ? 'rounded-[18px] border border-gray-100 bg-white/85 px-6 py-5.5 text-[19px] leading-[2.26] text-gray-700 whitespace-pre-line'
+        : feedbackTextClass;
     const selectedReportSummary = useMemo(() => {
         if (!selectedReportId) return null;
         return reports.find((item) => item.id === selectedReportId) || null;
@@ -1409,7 +1698,7 @@ export default function ReportBuilder() {
                 const data = await res.json();
                 if (cancelled) return;
                 const rows = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
-                setReports(rows as Array<{ id: string; student_name: string; score: number }>);
+                setReports(rows as ReportListItem[]);
             } catch (err) {
                 if (cancelled) return;
                 console.error('Failed to load report list:', err);
@@ -1529,6 +1818,7 @@ export default function ReportBuilder() {
 
     useEffect(() => {
         setSingleExportStatus('idle');
+        setLocalSaveStatus('idle');
         setBatchExportStatus('idle');
         setBatchExportSavedCount(0);
     }, [selectedReportId]);
@@ -1539,6 +1829,23 @@ export default function ReportBuilder() {
     }, [selectedReportIds]);
 
     useEffect(() => {
+        if (batchExportScope !== 'grade') return;
+        if (selectedExportGrade && availableGrades.includes(selectedExportGrade)) return;
+        setSelectedExportGrade(availableGrades[0] || '');
+    }, [availableGrades, batchExportScope, selectedExportGrade]);
+
+    useEffect(() => {
+        if (batchExportScope !== 'class') return;
+        if (selectedExportClass && availableClasses.includes(selectedExportClass)) return;
+        setSelectedExportClass(availableClasses[0] || '');
+    }, [availableClasses, batchExportScope, selectedExportClass]);
+
+    useEffect(() => {
+        setBatchExportStatus('idle');
+        setBatchExportSavedCount(0);
+    }, [batchExportScope, selectedExportGrade, selectedExportClass]);
+
+    useEffect(() => {
         if (!actionNotice) return;
         const timer = window.setTimeout(() => setActionNotice(null), 5000);
         return () => window.clearTimeout(timer);
@@ -1546,6 +1853,7 @@ export default function ReportBuilder() {
 
     useEffect(() => {
         setNoticeCopyState('idle');
+        setNoticeOpenState('idle');
     }, [actionNotice]);
 
     const exportStatusHint = useMemo(() => {
@@ -1555,11 +1863,11 @@ export default function ReportBuilder() {
         if (batchExportStatus === 'saving' && batchProgress.total > 0) {
             return `正在导出 ${batchProgress.current}/${batchProgress.total}`;
         }
-        if (batchExportStatus === 'saved') return `已保存到后端输出目录，共 ${batchExportSavedCount} 份`;
-        if (batchExportStatus === 'partial') return '批量导出已完成，部分文件保存失败';
+        if (batchExportStatus === 'saved') return `已保存 ${batchExportSavedCount} 份，范围：${batchExportScopeSummary}`;
+        if (batchExportStatus === 'partial') return `已保存 ${batchExportSavedCount} 份，范围：${batchExportScopeSummary}；部分失败`;
         if (batchExportStatus === 'error') return '导出失败，请重试';
         return '';
-    }, [batchExportSavedCount, batchExportStatus, batchProgress.current, batchProgress.total, singleExportStatus]);
+    }, [batchExportSavedCount, batchExportScopeSummary, batchExportStatus, batchProgress.current, batchProgress.total, singleExportStatus]);
 
     const handleCopyNoticeValue = useCallback(async () => {
         if (!actionNotice?.copyValue) return;
@@ -1571,6 +1879,33 @@ export default function ReportBuilder() {
             setNoticeCopyState('failed');
         }
     }, [actionNotice]);
+
+    const handleOpenNoticeDirectory = useCallback(async () => {
+        if (!actionNotice?.openValue) return;
+        setNoticeOpenState('opening');
+        try {
+            const res = await fetchWithTimeout(
+                `${API_HOST}/api/report-export/open-directory`,
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                        directory: actionNotice.openValue,
+                    }),
+                },
+                15000,
+            );
+            if (!res.ok) {
+                throw new Error(`Open export directory failed (${res.status})`);
+            }
+            setNoticeOpenState('opened');
+        } catch (err) {
+            console.error('Open export directory failed:', err);
+            setNoticeOpenState('failed');
+        }
+    }, [actionNotice, fetchWithTimeout]);
 
     const handleDragStart = (moduleId: string) => setDraggedModule(moduleId);
     const handleDragOver = (e: React.DragEvent) => e.preventDefault();
@@ -2033,7 +2368,7 @@ export default function ReportBuilder() {
             await waitForNextFrame();
             await waitForNextFrame();
 
-            const heightPx = Math.ceil(Math.max(clonedReport.scrollHeight, stage.scrollHeight));
+            const heightPx = Math.ceil(Math.max(clonedReport.scrollHeight, stage.scrollHeight, EXPORT_A4_PRINTABLE_HEIGHT_PX));
 
             Object.assign(clonedReport.style, {
                 height: `${heightPx}px`,
@@ -2090,6 +2425,11 @@ export default function ReportBuilder() {
             const blob = await renderReportImageBlob();
             const fileName = buildReportImageFileName(reportData);
             const image_base64 = await blobToBase64(blob);
+            const report = reports.find((item) => item.id === selectedReportId) ?? {
+                id: selectedReportId,
+                student_name: reportData.meta.student_name,
+                score: reportData.scores.overall_100,
+            };
             const res = await fetchWithTimeout(
                 `${API_HOST}/api/report-export/save`,
                 {
@@ -2100,6 +2440,7 @@ export default function ReportBuilder() {
                     body: JSON.stringify({
                         filename: fileName,
                         image_base64,
+                        class_name: parseClassNameFromReportItem(report),
                     }),
                 },
                 30000,
@@ -2120,6 +2461,8 @@ export default function ReportBuilder() {
                 detail: savedLabel,
                 copyValue: savedLabel,
                 copyLabel: '复制路径',
+                openValue: payload.directory,
+                openLabel: '打开目录',
             });
             setSingleExportStatus('saved');
         } catch (err) {
@@ -2131,10 +2474,45 @@ export default function ReportBuilder() {
         }
     };
 
+    const handleSaveAs = async () => {
+        if (!reportData) return;
+        setActionNotice(null);
+        setLocalSaveStatus('saving');
+        setSingleExportStatus('idle');
+        setBatchExportStatus('idle');
+        setBatchExportSavedCount(0);
+        try {
+            const blob = await renderReportImageBlob();
+            const fileName = buildReportImageFileName(reportData);
+            const objectUrl = URL.createObjectURL(blob);
+            try {
+                const link = document.createElement('a');
+                link.href = objectUrl;
+                link.download = fileName;
+                link.rel = 'noopener';
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+            } finally {
+                window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+            }
+            setLocalSaveStatus('saved');
+            setActionNotice({
+                type: 'success',
+                title: '已弹出保存位置窗口',
+                message: `另存为已准备：${fileName}`,
+            });
+        } catch (err) {
+            console.error('Save-as failed:', err);
+            setLocalSaveStatus('error');
+            setActionNotice({ type: 'error', message: formatActionError('Save as', err, 'Unknown error') });
+        }
+    };
+
     // Batch-generate report images.
     const handleBatchGenerate = async () => {
-        if (selectedReportIds.size === 0) {
-            setActionNotice({ type: 'info', message: 'Please select reports first.' });
+        if (batchExportTargetIds.length === 0) {
+            setActionNotice({ type: 'info', message: '当前导出范围内没有可导出的报告。' });
             return;
         }
 
@@ -2143,23 +2521,28 @@ export default function ReportBuilder() {
         setSingleExportStatus('idle');
         setBatchExportStatus('saving');
         setBatchExportSavedCount(0);
-        const ids = Array.from(selectedReportIds);
+        const ids = batchExportTargetIds;
         setBatchProgress({ current: 0, total: ids.length, name: '' });
         const errorList: string[] = [];
-        const exportItems: Array<{ filename: string; image_base64: string }> = [];
+        const exportItems: Array<{ filename: string; image_base64: string; class_name: string }> = [];
 
         try {
             await freezeBatchFeedback();
 
             for (let i = 0; i < ids.length; i++) {
                 const id = ids[i];
-                const report = reports.find(r => r.id === id);
+                let report = reports.find(r => r.id === id);
                 const studentName = report?.student_name || id;
                 setBatchProgress({ current: i + 1, total: ids.length, name: studentName });
 
                 try {
                     const data = await fetchReportDataById(id);
                     setReportData(data);
+                    report = report ?? {
+                        id,
+                        student_name: data.meta.student_name,
+                        score: data.scores.overall_100,
+                    };
 
                     await new Promise<void>((resolve) => {
                         requestAnimationFrame(() => {
@@ -2175,6 +2558,7 @@ export default function ReportBuilder() {
                         exportItems.push({
                             filename: fileName,
                             image_base64: await blobToBase64(blob),
+                            class_name: parseClassNameFromReportItem(report),
                         });
 
                         await new Promise((resolve) => setTimeout(resolve, 200));
@@ -2226,16 +2610,27 @@ export default function ReportBuilder() {
                     setActionNotice({
                         type: 'success',
                         title: '已保存到后端导出目录',
-                        message: `批量导出已完成，共保存 ${savedCount} 份报告图片。`,
-                        detail: directory || `Saved ${savedCount} report image(s).`,
+                        message: `已导出 ${savedCount} 份，范围：${batchExportScopeSummary}。`,
+                        detail: directory ? `归档根目录：${directory}` : `已保存 ${savedCount} 份报告图片。`,
                         copyValue: directory || undefined,
                         copyLabel: directory ? '复制路径' : undefined,
+                        openValue: directory || undefined,
+                        openLabel: directory ? '打开目录' : undefined,
                     });
                 } else {
                     setBatchExportStatus('partial');
                     setActionNotice({
                         type: 'info',
-                        message: `Saved ${savedCount} report image(s), failed ${errorList.length}. Failed: ${errorList.join(', ')}`,
+                        title: '部分导出成功',
+                        message: `已导出 ${savedCount} 份，范围：${batchExportScopeSummary}；失败 ${errorList.length} 份。`,
+                        detail: [
+                            directory ? `归档根目录：${directory}` : '',
+                            errorList.length > 0 ? `失败名单：${errorList.join(', ')}` : '',
+                        ].filter(Boolean).join('\n'),
+                        copyValue: directory || undefined,
+                        copyLabel: directory ? '复制路径' : undefined,
+                        openValue: directory || undefined,
+                        openLabel: directory ? '打开目录' : undefined,
                     });
                 }
             } else {
@@ -2243,7 +2638,9 @@ export default function ReportBuilder() {
                 setBatchExportSavedCount(0);
                 setActionNotice({
                     type: 'info',
-                    message: `Done with partial failures: success 0, failed ${errorList.length}. Failed: ${errorList.join(', ')}`,
+                    title: '部分导出成功',
+                    message: `已导出 0 份，范围：${batchExportScopeSummary}；失败 ${errorList.length} 份。`,
+                    detail: errorList.length > 0 ? `失败名单：${errorList.join(', ')}` : '没有成功保存的报告图片。',
                 });
             }
         } catch (err) {
@@ -2257,13 +2654,19 @@ export default function ReportBuilder() {
         }
     };
     const singleExportButtonLabel = singleExportStatus === 'saving' ? '导出中...' : singleExportStatus === 'saved' ? '已保存' : singleExportStatus === 'error' ? '导出失败' : '单张导出';
+    const localSaveButtonLabel = localSaveStatus === 'saving' ? '保存中...' : localSaveStatus === 'saved' ? '已弹出' : localSaveStatus === 'error' ? '保存失败' : '另存为...';
+    const batchExportScopeLabel = batchExportScope === 'grade'
+        ? selectedExportGrade || '按年级'
+        : batchExportScope === 'class'
+            ? selectedExportClass || '按班级'
+            : '全部';
     const batchExportButtonLabel = batchExportStatus === 'saving'
         ? `导出中 ${batchProgress.current}/${batchProgress.total}`
         : batchExportStatus === 'error'
             ? '导出失败'
         : batchExportStatus === 'saved' || batchExportStatus === 'partial'
             ? `已保存 ${batchExportSavedCount} 份`
-            : `批量导出 (${selectedReportIds.size})`;
+            : `批量导出（${batchExportScopeLabel}）`;
     const toggleSelectAll = () => {
         if (selectedReportIds.size === reports.length) {
             setSelectedReportIds(new Set());
@@ -2326,7 +2729,7 @@ export default function ReportBuilder() {
                         <div className="mb-4">
                             <div className="text-[11px] uppercase tracking-[0.24em] text-cyan-300/80">右侧编辑抽屉</div>
                             <h2 className="text-lg font-bold text-white mt-2 flex items-center gap-2">
-                                <span className="text-2xl">🧩</span> 当前打印内容
+                                <span className="text-2xl">??</span> 当前打印内容
                             </h2>
                             <p className="text-xs text-gray-500 mt-1">默认四个模块已勾选。可继续添加、删除或拖拽排序。</p>
                         </div>
@@ -2436,28 +2839,51 @@ export default function ReportBuilder() {
 
                         <div className="mt-4 pt-4 border-t border-white/10">
                             <div className="grid grid-cols-1 gap-2">
-                                <button
-                                    onClick={handleCapture}
-                                    disabled={!reportData || isCapturing}
-                                    className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold text-white transition-colors disabled:opacity-50 ${
-                                        singleExportStatus === 'saved'
-                                            ? 'bg-emerald-500 hover:bg-emerald-500'
-                                            : singleExportStatus === 'error'
-                                                ? 'bg-red-500 hover:bg-red-500'
-                                            : 'bg-blue-500 hover:bg-blue-600'
-                                    }`}
-                                >
-                                    {singleExportStatus === 'saved' && <Check className="h-4 w-4" />}
-                                    {singleExportStatus === 'error' && <X className="h-4 w-4" />}
-                                    {singleExportButtonLabel}
-                                </button>
+                                <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+                                    <button
+                                        onClick={handleCapture}
+                                        disabled={!reportData || isCapturing}
+                                        className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold text-white transition-colors disabled:opacity-50 ${
+                                            singleExportStatus === 'saved'
+                                                ? 'bg-emerald-500 hover:bg-emerald-500'
+                                                : singleExportStatus === 'error'
+                                                    ? 'bg-red-500 hover:bg-red-500'
+                                                : 'bg-blue-500 hover:bg-blue-600'
+                                        }`}
+                                    >
+                                        {singleExportStatus === 'saved' && <Check className="h-4 w-4" />}
+                                        {singleExportStatus === 'error' && <X className="h-4 w-4" />}
+                                        {singleExportButtonLabel}
+                                    </button>
+                                    <button
+                                        onClick={handleSaveAs}
+                                        disabled={!reportData || isCapturing}
+                                        className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors disabled:opacity-50 ${
+                                            localSaveStatus === 'saved'
+                                                ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                                                : localSaveStatus === 'error'
+                                                    ? 'border-red-300 bg-red-50 text-red-700'
+                                                    : 'border-white/15 bg-white/5 text-white hover:bg-white/10'
+                                        }`}
+                                    >
+                                        {localSaveStatus === 'saved' && <Check className="h-4 w-4" />}
+                                        {localSaveStatus === 'error' && <X className="h-4 w-4" />}
+                                        {localSaveButtonLabel}
+                                    </button>
+                                </div>
                                 <div className="mt-2 min-h-[20px] text-xs font-medium text-emerald-300/90">
                                     {singleExportStatus === 'saved'
                                         ? '已保存到后端输出目录'
+                                        : localSaveStatus === 'saved'
+                                            ? '已弹出保存位置窗口'
                                         : singleExportStatus === 'error'
                                             ? '导出失败，请重试'
+                                            : localSaveStatus === 'error'
+                                                ? '另存为失败，请重试'
                                             : singleExportStatus === 'saving'
                                                 ? exportStatusHint
+                                                : localSaveStatus === 'saving'
+                                                    ? '正在准备另存为...'
                                                 : ''}
                                 </div>
                                 <button
@@ -2503,19 +2929,36 @@ export default function ReportBuilder() {
                                             </div>
                                         )}
                                     </div>
-                                    {actionNotice.copyValue && (
-                                        <button
-                                            type="button"
-                                            onClick={() => void handleCopyNoticeValue()}
-                                            className="rounded-lg border border-emerald-300/30 bg-emerald-400/10 px-3 py-2 text-xs font-semibold text-emerald-100 hover:bg-emerald-400/20"
-                                        >
-                                            {noticeCopyState === 'copied'
-                                                ? '已复制'
-                                                : noticeCopyState === 'failed'
-                                                    ? '复制失败'
-                                                    : (actionNotice.copyLabel || '复制')}
-                                        </button>
-                                    )}
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {actionNotice.copyValue && (
+                                            <button
+                                                type="button"
+                                                onClick={() => void handleCopyNoticeValue()}
+                                                className="rounded-lg border border-emerald-300/30 bg-emerald-400/10 px-3 py-2 text-xs font-semibold text-emerald-100 hover:bg-emerald-400/20"
+                                            >
+                                                {noticeCopyState === 'copied'
+                                                    ? '已复制'
+                                                    : noticeCopyState === 'failed'
+                                                        ? '复制失败'
+                                                        : (actionNotice.copyLabel || '复制')}
+                                            </button>
+                                        )}
+                                        {actionNotice.openValue && (
+                                            <button
+                                                type="button"
+                                                onClick={() => void handleOpenNoticeDirectory()}
+                                                className="rounded-lg border border-cyan-300/30 bg-cyan-400/10 px-3 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-400/20"
+                                            >
+                                                {noticeOpenState === 'opening'
+                                                    ? '打开中...'
+                                                    : noticeOpenState === 'opened'
+                                                        ? '已打开'
+                                                        : noticeOpenState === 'failed'
+                                                            ? '打开失败'
+                                                            : (actionNotice.openLabel || '打开')}
+                                            </button>
+                                        )}
+                                    </div>
                                 </div>
                             </div>
                         )}
@@ -2524,18 +2967,18 @@ export default function ReportBuilder() {
                                 <div className="min-w-[180px]">
                                     <div className="text-[11px] uppercase tracking-[0.24em] text-emerald-300/80">批量输出</div>
                                     <h1 className="mt-1 flex items-center gap-3 text-2xl font-bold text-white">
-                                        <span className="text-3xl">🧾</span> 报告中心
+                                        <span className="text-3xl">??</span> 报告中心
                                     </h1>
                                     <p className="mt-2 text-xs text-gray-400">{reportCenterMode.title}</p>
                                 </div>
                                 <div className="min-w-[360px] flex-1">
-                                    <div className="mb-1 text-xs font-semibold text-gray-400">选择报告</div>
+                                    <div className="mb-1 text-[11px] text-gray-500">快速定位单份报告</div>
                                     <select
                                         value={selectedReportId || ''}
                                         onChange={(e) => setSelectedReportId(e.target.value || null)}
                                         className="w-full bg-[#1e1e24] border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
                                     >
-                                        <option value="">选择学生报告...</option>
+                                        <option value="">快速定位单份报告...</option>
                                         {reports.map(r => (
                                             <option key={r.id} value={r.id}>
                                                 {r.student_name} | {formatReportTimestamp(r.id.split('_')[1] || '')} | {Math.round(r.score)}分 | 报告编号 {selectorSubmissionId(r.id)}
@@ -2618,25 +3061,73 @@ export default function ReportBuilder() {
                                 <div className="text-sm font-semibold text-white">批量输出列表</div>
                                 <div className="text-xs text-gray-500">生成时间 / 报告编号 / 分数</div>
                             </div>
+                            <div className="mb-3 flex flex-wrap items-end gap-3 rounded-xl border border-white/10 bg-white/5 px-3 py-3">
+                                <div className="min-w-[140px]">
+                                    <div className="mb-1 text-xs font-semibold text-gray-400">导出范围</div>
+                                    <select
+                                        value={batchExportScope}
+                                        onChange={(e) => setBatchExportScope(e.target.value as 'all' | 'grade' | 'class')}
+                                        className="w-full rounded-lg border border-white/10 bg-[#121217] px-3 py-2 text-sm text-white focus:outline-none focus:border-primary/50"
+                                    >
+                                        <option value="all">全部</option>
+                                        <option value="grade">按年级</option>
+                                        <option value="class">按班级</option>
+                                    </select>
+                                </div>
+                                {batchExportScope === 'grade' && (
+                                    <div className="min-w-[160px]">
+                                        <div className="mb-1 text-xs font-semibold text-gray-400">年级</div>
+                                        <select
+                                            value={selectedExportGrade}
+                                            onChange={(e) => setSelectedExportGrade(e.target.value)}
+                                            className="w-full rounded-lg border border-white/10 bg-[#121217] px-3 py-2 text-sm text-white focus:outline-none focus:border-primary/50"
+                                        >
+                                            {availableGrades.map((grade) => (
+                                                <option key={grade} value={grade}>{grade}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                )}
+                                {batchExportScope === 'class' && (
+                                    <div className="min-w-[180px]">
+                                        <div className="mb-1 text-xs font-semibold text-gray-400">班级</div>
+                                        <select
+                                            value={selectedExportClass}
+                                            onChange={(e) => setSelectedExportClass(e.target.value)}
+                                            className="w-full rounded-lg border border-white/10 bg-[#121217] px-3 py-2 text-sm text-white focus:outline-none focus:border-primary/50"
+                                        >
+                                            {availableClasses.map((className) => (
+                                                <option key={className} value={className}>{className}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                )}
+                                <div className="min-w-[160px] text-xs leading-5 text-gray-400">
+                                    当前范围：<span className="font-semibold text-white">{batchExportScopeLabel}</span>
+                                    <div>将导出 {batchExportTargetIds.length} 份报告</div>
+                                </div>
+                            </div>
                             <div className="flex items-center gap-4">
                                 {/* 涓嬫媺閫夋嫨鍣?*/}
                                 <div className="relative flex-1">
-                                    <div className="flex items-center gap-2">
-                                        <button
-                                            onClick={toggleSelectAll}
-                                            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-white/5 border border-white/10 hover:border-white/30 transition-colors"
-                                        >
-                                            <div className={`w-4 h-4 border rounded flex items-center justify-center ${selectedReportIds.size === reports.length && reports.length > 0 ? 'bg-primary border-primary' : 'border-gray-500'}`}>
-                                                {selectedReportIds.size === reports.length && reports.length > 0 && <Check className="w-3 h-3 text-black" />}
-                                            </div>
-                                            <span className="text-sm text-gray-300">全选</span>
-                                        </button>
-
-                                        <span className="text-sm text-gray-500">已选 {selectedReportIds.size}/{reports.length}</span>
+                                    <div className="mb-3 flex items-center justify-between gap-3">
+                                        <div className="text-xs font-semibold text-gray-400">人工核对列表</div>
+                                        <div className="flex items-center gap-1.5">
+                                            <span className="text-[11px] text-gray-500">仅供人工核对</span>
+                                            <button
+                                                onClick={toggleSelectAll}
+                                                className="flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-transparent border border-white/5 hover:border-white/20 hover:bg-white/5 transition-colors"
+                                            >
+                                                <div className={`w-4 h-4 border rounded flex items-center justify-center ${selectedReportIds.size === reports.length && reports.length > 0 ? 'bg-primary/80 border-primary/80' : 'border-gray-600'}`}>
+                                                    {selectedReportIds.size === reports.length && reports.length > 0 && <Check className="w-3 h-3 text-black" />}
+                                                </div>
+                                                <span className="text-xs text-gray-400">全选</span>
+                                            </button>
+                                        </div>
                                     </div>
 
                                     {/* 鍕鹃€夊垪琛?*/}
-                                    <div className="mt-3 max-h-52 overflow-y-auto scrollbar-thin scrollbar-track-gray-800 scrollbar-thumb-gray-600">
+                                    <div className="max-h-52 overflow-y-auto scrollbar-thin scrollbar-track-gray-800 scrollbar-thumb-gray-600">
                                         <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
                                             {reports.map(r => (
                                                 <div
@@ -2681,7 +3172,7 @@ export default function ReportBuilder() {
                                 </div>
 
                                 <div className="w-52 rounded-xl border border-dashed border-white/10 bg-white/5 px-4 py-3 text-xs leading-5 text-gray-400">
-                                    选中后可直接批量导出。单份报告的个性化修改与单张导出都放在右侧编辑抽屉。
+                                    勾选仅用于人工核对。批量导出仅按上方范围执行，单份报告修改与单张导出仍在右侧编辑抽屉。
                                 </div>
                             </div>
 
@@ -2702,22 +3193,25 @@ export default function ReportBuilder() {
                             )}
                         </div>
 
-                        {selectedReportIds.size > 0 && (
+                        {reports.length > 0 && (
                             <div className="rounded-2xl border border-fuchsia-400/20 bg-[#17171c]/95 px-4 py-3 shadow-2xl">
                                 <div className="flex items-center justify-between gap-4">
                                     <div>
                                         <div className="text-[11px] uppercase tracking-[0.24em] text-fuchsia-300/80">批量操作条</div>
-                                        <div className="mt-1 text-sm font-semibold text-white">已选 {selectedReportIds.size} 份，选中后可直接批量导出。</div>
+                                        <div className="mt-1 text-sm font-semibold text-white">当前范围 {batchExportScopeLabel}，可直接批量导出 {batchExportTargetIds.length} 份报告。</div>
+                                        <div className="mt-1 text-xs text-gray-400">批量导出仅按上方范围执行，与下方勾选无关。</div>
                                     </div>
                                     <button
                                         onClick={handleBatchGenerate}
-                                        disabled={selectedReportIds.size === 0 || isCapturing}
+                                        disabled={batchExportTargetIds.length === 0 || isCapturing}
                                         className={`inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r px-5 py-2.5 text-sm font-bold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 ${
-                                            batchExportStatus === 'saved' || batchExportStatus === 'partial'
+                                            batchExportStatus === 'saved'
                                                 ? 'from-emerald-500 to-green-500'
+                                                : batchExportStatus === 'partial'
+                                                    ? 'from-amber-500 to-orange-500'
                                                 : batchExportStatus === 'error'
                                                     ? 'from-red-500 to-rose-500'
-                                                : 'from-purple-500 to-pink-500'
+                                                    : 'from-purple-500 to-pink-500'
                                         }`}
                                     >
                                         {(batchExportStatus === 'saved' || batchExportStatus === 'partial') && <Check className="h-4 w-4" />}
@@ -2727,9 +3221,9 @@ export default function ReportBuilder() {
                                 </div>
                                 <div className="mt-2 min-h-[20px] text-xs font-medium text-emerald-300/90">
                                     {batchExportStatus === 'saved'
-                                        ? <>已保存到后端输出目录，共 {batchExportSavedCount} 份</>
+                                        ? <>已保存 {batchExportSavedCount} 份，范围：{batchExportScopeSummary}</>
                                         : batchExportStatus === 'partial'
-                                            ? <>已保存到后端输出目录，共 {batchExportSavedCount} 份</>
+                                            ? <>已保存 {batchExportSavedCount} 份，范围：{batchExportScopeSummary}；部分失败</>
                                             : batchExportStatus === 'error'
                                                 ? '导出失败，请重试'
                                                 : batchExportStatus === 'saving'
@@ -2745,7 +3239,7 @@ export default function ReportBuilder() {
                         ref={reportRef}
                         onDragOver={handleDragOver}
                         onDrop={handleDrop}
-                        className={`report-print-root capture-template-${captureTemplate} rounded-lg shadow-2xl mx-auto print:shadow-none print:rounded-none
+                        className={`report-print-root capture-template-${captureTemplate} rounded-lg shadow-2xl mx-auto flex flex-col print:shadow-none print:rounded-none
                             ${draggedModule ? 'ring-2 ring-primary ring-dashed' : ''}`}
                         style={{
                             width: '210mm',
@@ -2787,7 +3281,7 @@ export default function ReportBuilder() {
                         )}
 
                         <div
-                            className={`report-content-surface ${captureTemplate === 'classic' ? '' : 'report-content-surface-themed'} ${currentImportedTemplate ? 'report-content-surface-imported' : ''}`}
+                            className={`report-content-surface ${captureTemplate === 'classic' ? '' : 'report-content-surface-themed'} ${currentImportedTemplate ? 'report-content-surface-imported' : ''} ${isDefaultExportLayout ? defaultExportSurfaceClass : ''}`.trim()}
                             style={currentImportedTemplate
                                 ? { padding: `${currentImportedTemplate.contentPaddingPx}px` }
                                 : undefined}
@@ -2799,17 +3293,23 @@ export default function ReportBuilder() {
                                     <p className="text-sm text-gray-500 mt-1">未选择报告时可先在批量列表中点击“编辑此份”。</p>
                                 </div>
                             ) : (
-                                <div className="text-gray-800 space-y-4">
+                                <div
+                                    ref={reportBodyRef}
+                                    data-density-mode={reportDensityMode}
+                                    data-default-export-layout={isDefaultExportLayout ? 'true' : 'false'}
+                                    className="flex flex-1 flex-col text-gray-800"
+                                > 
                                 {/* 鎶ュ憡澶撮儴 */}
-                                <div className="report-header text-center pb-3 border-b-2 border-gray-200">
-                                    <h1 className="text-xl font-bold text-gray-900">英语朗读评测报告</h1>
-                                    <div className="flex justify-center gap-8 mt-1 text-sm text-gray-600">
+                                <div className={`report-header text-center border-b-2 border-gray-200 ${reportHeaderPaddingClass}`}>
+                                    <h1 className={`font-bold text-gray-900 ${reportHeaderTitleClass}`}>英语朗读评测报告</h1>
+                                    <div className={`flex justify-center gap-8 text-gray-600 ${reportHeaderMetaClass}`}>
                                         <span>学生: <strong>{reportData.meta.student_name || reportData.meta.student_id}</strong></span>
                                         <span>日期: {new Date(reportData.meta.timestamp).toLocaleDateString()}</span>
                                     </div>
                                 </div>
 
                                 {/* 妯″潡娓叉煋 */}
+                                <div className={`flex flex-1 flex-col ${isDefaultExportLayout ? defaultExportBodySpacingClass : reportBodySpacingClass}`}>
                                 {selectedModules.map(moduleId => (
                                     <div
                                         key={moduleId}
@@ -2824,109 +3324,157 @@ export default function ReportBuilder() {
 
                                         {/* 鎬诲垎姒傝 */}
                                         {moduleId === 'score_overview' && (
-                                            <div className="border border-gray-200 rounded-lg p-4">
-                                                <div className="flex items-center justify-between mb-3">
-                                                    <h3 className="text-base font-bold">📊 总分概览</h3>
-                                                </div>
-                                                <div className="flex items-center gap-6">
-                                                    <div className="relative w-20 h-20">
-                                                        <svg className="w-full h-full transform -rotate-90">
-                                                            <circle cx="40" cy="40" r="35" stroke="#E5E7EB" strokeWidth="6" fill="none" />
-                                                            <circle cx="40" cy="40" r="35"
-                                                                stroke={getGradeInfo(reportData.scores.overall_100, gradeThresholds).color}
-                                                                strokeWidth="6" fill="none"
-                                                                strokeDasharray={2 * Math.PI * 35}
-                                                                strokeDashoffset={2 * Math.PI * 35 * (1 - reportData.scores.overall_100 / 100)}
-                                                                strokeLinecap="round"
-                                                            />
-                                                        </svg>
-                                                        <div className="absolute inset-0 flex flex-col items-center justify-center">
-                                                            <span
-                                                                className={`${scoreViewMode === 'grade' ? 'text-lg' : 'text-xl'} font-bold`}
-                                                                style={{ color: getGradeInfo(reportData.scores.overall_100, gradeThresholds).color }}
-                                                            >
-                                                                {scoreViewMode === 'grade'
-                                                                    ? getGradeInfo(reportData.scores.overall_100, gradeThresholds).label
-                                                                    : Math.round(reportData.scores.overall_100)}
-                                                            </span>
-                                                            <div className="text-xs text-gray-500 mt-0.5">综合评价</div>
-                                                        </div>
-                                                    </div>
-                                                    <div className="grid grid-cols-2 gap-2 flex-1">
+                                            <div className={`border border-gray-200 rounded-lg p-4 ${scoreOverviewSectionClass} ${defaultExportOverviewSectionClass}`.trim()}>
+                                                <ReportSectionHeader title="总分概览" tone="indigo" />
+                                                <ReportSectionBodyStack>
+                                                <div className={`score-overview-radial-shell grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center ${defaultExportOverviewShellClass}`}>
+                                                    <div className="score-overview-subscore-grid grid grid-cols-1 gap-2 self-stretch">
                                                         {[
-                                                            { label: '发音', score: reportData.scores.pronunciation_100, color: '#3B82F6' },
-                                                            { label: '语调', score: reportData.scores.intonation_100, color: '#22C55E' },
-                                                            { label: '流利度', score: reportData.scores.fluency_100, color: '#F59E0B' },
-                                                            { label: '完整度', score: completenessDisplayScore, color: '#A855F7' },
+                                                            { label: '发音', score: reportData.scores.pronunciation_100, color: '#3B82F6', bg: '#EFF6FF' },
+                                                            { label: '流利度', score: reportData.scores.fluency_100, color: '#F59E0B', bg: '#FFF7ED' },
                                                         ].map(item => (
-                                                            <div key={item.label} className="p-2 border rounded text-center" style={{ borderColor: item.color + '40' }}>
+                                                            <div
+                                                                key={item.label}
+                                                                className={`score-overview-subscore-card border text-center print:px-2.5 print:py-2 ${defaultExportOverviewCardClass}`}
+                                                                style={{ borderColor: `${item.color}33`, backgroundColor: item.bg }}
+                                                            >
+                                                                <div className={`${defaultExportOverviewLabelClass} font-medium text-gray-500`}>{item.label}</div>
                                                                 <div
-                                                                    className="text-lg font-bold"
+                                                                    className={`${defaultExportOverviewMetricScoreClass} font-bold leading-none`}
                                                                     style={{ color: scoreViewMode === 'grade' ? getGradeInfo(item.score, gradeThresholds).color : item.color }}
                                                                 >
                                                                     {scoreViewMode === 'grade' ? getGradeInfo(item.score, gradeThresholds).label : Math.round(item.score)}
                                                                 </div>
-                                                                <div className="text-xs text-gray-500">{item.label}</div>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+
+                                                    <div className={`score-overview-overall-core relative mx-auto flex items-center justify-center ${defaultExportOverviewCoreClass}`}>
+                                                        <svg className="h-full w-full -rotate-90 transform" viewBox="0 0 128 128">
+                                                            <circle cx="64" cy="64" r="52" stroke="#E5E7EB" strokeWidth="9" fill="none" />
+                                                            <circle
+                                                                cx="64"
+                                                                cy="64"
+                                                                r="52"
+                                                                stroke={getGradeInfo(reportData.scores.overall_100, gradeThresholds).color}
+                                                                strokeWidth="9"
+                                                                fill="none"
+                                                                strokeDasharray={2 * Math.PI * 52}
+                                                                strokeDashoffset={2 * Math.PI * 52 * (1 - reportData.scores.overall_100 / 100)}
+                                                                strokeLinecap="round"
+                                                            />
+                                                        </svg>
+                                                        <div className="score-overview-overall-copy absolute inset-0 flex items-center justify-center">
+                                                            <div className="score-overview-overall-copy-stack flex -translate-y-[3px] flex-col items-center justify-center gap-0.5 text-center">
+                                                                <span
+                                                                    className={`score-overview-overall-score inline-flex min-w-[3ch] items-center justify-center tabular-nums ${defaultExportOverallScoreClass} font-bold leading-none`}
+                                                                    style={{ color: getGradeInfo(reportData.scores.overall_100, gradeThresholds).color }}
+                                                                >
+                                                                    {scoreViewMode === 'grade'
+                                                                        ? getGradeInfo(reportData.scores.overall_100, gradeThresholds).label
+                                                                        : Math.round(reportData.scores.overall_100)}
+                                                                </span>
+                                                                <div className={`score-overview-overall-label text-center ${defaultExportOverallLabelClass}`}>
+                                                                    综合评价
+                                                                </div>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+
+                                                    <div className="score-overview-subscore-grid grid grid-cols-1 gap-2 self-stretch">
+                                                        {[
+                                                            { label: '语调', score: reportData.scores.intonation_100, color: '#22C55E', bg: '#F0FDF4' },
+                                                            { label: '完整度', score: completenessDisplayScore, color: '#A855F7', bg: '#FAF5FF' },
+                                                        ].map(item => (
+                                                            <div
+                                                                key={item.label}
+                                                                className={`score-overview-subscore-card border text-center print:px-2.5 print:py-2 ${defaultExportOverviewCardClass}`}
+                                                                style={{ borderColor: `${item.color}33`, backgroundColor: item.bg }}
+                                                            >
+                                                                <div className={`${defaultExportOverviewLabelClass} font-medium text-gray-500`}>{item.label}</div>
+                                                                <div
+                                                                    className={`${defaultExportOverviewMetricScoreClass} font-bold leading-none`}
+                                                                    style={{ color: scoreViewMode === 'grade' ? getGradeInfo(item.score, gradeThresholds).color : item.color }}
+                                                                >
+                                                                    {scoreViewMode === 'grade' ? getGradeInfo(item.score, gradeThresholds).label : Math.round(item.score)}
+                                                                </div>
                                                             </div>
                                                         ))}
                                                     </div>
                                                 </div>
+                                                </ReportSectionBodyStack>
                                             </div>
                                         )}
 
                                         {/* 鏈楄瀵圭収 */}
                                         {moduleId === 'text_highlight' && (
-                                            <div className="border border-gray-200 rounded-lg p-4">
-                                                <h3 className="text-base font-bold mb-2">📉 朗读对照</h3>
-                                                <div className="flex flex-wrap gap-1 leading-loose text-sm">
-                                                    {readingDisplayWords.map((word, idx) => (
-                                                        <span
-                                                            key={idx}
-                                                            style={{ color: isMergedPunctuationToken(word.word) ? '#1F2937' : getTagColor(getDisplayTag(word)) }}
-                                                            className="font-medium"
-                                                        >
-                                                            {normalizeDisplayWord(word.word)}
-                                                        </span>
-                                                    ))}
-                                                </div>
-                                                <div className="flex gap-4 mt-2 text-xs">
-                                                    <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-green-500"></span> 正确</span>
-                                                    <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-yellow-500"></span> 待加强</span>
-                                                    <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-red-500"></span> 需改进</span>
-                                                </div>
+                                            <div className={`border border-gray-200 rounded-lg p-4 ${readingSectionClass} ${defaultExportReadingSectionClass}`.trim()}>
+                                                <ReportSectionHeader title="朗读对照" tone="slate" className="mb-2" />
+                                                <ReportSectionBodyStack className="space-y-2.5">
+                                                    <div className={`flex flex-wrap gap-1 ${defaultExportReadingTextClass}`.trim()}>
+                                                        {readingDisplayWords.map((word, idx) => (
+                                                            <span
+                                                                key={idx}
+                                                                style={{ color: isMergedPunctuationToken(word.word) ? '#1F2937' : getTagColor(getDisplayTag(word)) }}
+                                                                className="font-medium"
+                                                            >
+                                                                {normalizeDisplayWord(word.word)}
+                                                            </span>
+                                                        ))}
+                                                    </div>
+                                                    <div className="flex gap-4 text-xs">
+                                                        <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-green-500"></span> 正确</span>
+                                                        <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-yellow-500"></span> 待加强</span>
+                                                        <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-red-500"></span> 需改进</span>
+                                                    </div>
+                                                </ReportSectionBodyStack>
                                             </div>
                                         )}
 
                                         {/* 鏍稿績鍙戦煶璇婃柇 */}
                                         {moduleId === 'pronunciation_diagnosis' && (
-                                            <div className="border border-gray-200 rounded-lg p-4">
-                                                <h3 className="text-base font-bold mb-2">🎯 核心发音诊断</h3>
+                                            <div className={`border border-gray-200 rounded-lg p-4 ${defaultExportPronunciationSectionClass}`.trim()}>
+                                                <ReportSectionHeader title="核心发音诊断" tone="rose" className="mb-2" />
                                                 {reportData.analysis.weak_words?.length > 0 ? (
-                                                    <div className="space-y-2">
-                                                        <div className="text-sm text-gray-600">建议重点练习的单词：</div>
-                                                        <div className="mt-1 space-y-1.5">
+                                                    <ReportSectionBodyStack className={feedbackBodyStackClass}>
+                                                        <div className="flex items-center gap-2">
+                                                            <span className="pronunciation-focus-title-marker h-2.5 w-5 rounded-full bg-gradient-to-r from-rose-300 via-amber-300 to-yellow-300"></span>
+                                                            <div className="text-sm font-semibold text-gray-800">建议重点练习的单词与音素</div>
+                                                        </div>
+                                                        <div className={`pronunciation-focus-chip-wrap flex flex-wrap ${defaultExportPronunciationWrapClass}`}>
                                                             {focusWordPhonemePairs.map((item, idx) => (
-                                                                <div key={`${item.word}-${idx}`} className="rounded-md border border-yellow-200 bg-yellow-50 px-3 py-2">
-                                                                    <div className="flex flex-wrap items-center gap-2">
-                                                                        <span className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-sm font-medium">
-                                                                            {item.word}
-                                                                        </span>
+                                                                <div
+                                                                    key={`${item.word}-${idx}`}
+                                                                    className={`pronunciation-focus-chip-item inline-flex items-center ${defaultExportPronunciationItemClass} ${PRONUNCIATION_CHIP_TONE_CLASS[item.severity]}`}
+                                                                >
+                                                                    <span
+                                                                        className={`pronunciation-focus-chip-word rounded-full px-2.5 py-0.5 font-semibold ${
+                                                                            item.severity === 'high' ? 'text-[15px]' : 'text-sm'
+                                                                        } ${PRONUNCIATION_WORD_TONE_CLASS[item.severity]}`}
+                                                                    >
+                                                                        {item.word}
+                                                                    </span>
                                                                         {item.phonemes.length > 0 ? (
                                                                             item.phonemes.map((phoneme) => (
-                                                                                <span key={`${item.word}-${phoneme}`} className="bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded text-sm">
+                                                                                <span
+                                                                                    key={`${item.word}-${phoneme}`}
+                                                                                    className="pronunciation-focus-chip-phoneme rounded-full border border-amber-200 bg-white px-1.5 py-0.5 text-[11px] font-semibold tracking-[0.02em] text-amber-700"
+                                                                                >
                                                                                     /{phoneme}/
                                                                                 </span>
                                                                             ))
                                                                         ) : (
-                                                                            <span className="text-xs text-gray-500">
-                                                                                建议结合整词多听多读，关注发音细节。
+                                                                            <span className="rounded-full bg-white/80 px-2 py-0.5 text-[11px] text-gray-500">
+                                                                                多听多读，关注细节
                                                                             </span>
                                                                         )}
-                                                                    </div>
                                                                 </div>
                                                             ))}
                                                         </div>
-                                                    </div>
+                                                        <div className="pronunciation-focus-footnote text-[10px] leading-4 text-gray-400">
+                                                            建议结合整词多听多读，关注发音细节。
+                                                        </div>
+                                                    </ReportSectionBodyStack>
                                                 ) : (
                                                     <div className="text-green-600 text-sm">发音整体良好。</div>
                                                 )}
@@ -2935,63 +3483,70 @@ export default function ReportBuilder() {
 
                                         {/* 缁煎悎鍙嶉 */}
                                         {moduleId === 'ai_feedback' && reportData.engine_raw?.integrated_feedback && (
-                                                <div className="border border-gray-200 rounded-lg p-4">
-                                                    <div className="mb-2 flex flex-wrap items-start justify-between gap-2 export-hidden">
-                                                        <h3 className="text-base font-bold flex items-center gap-2">
-                                                            <span>👩‍🏫 综合反馈</span>
-                                                        {feedbackSourceTag && (
-                                                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-gray-300 text-gray-600 uppercase">
-                                                                {feedbackSourceTag}
-                                                            </span>
-                                                        )}
-                                                        {hasFeedbackOverride && (
-                                                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-emerald-200 text-emerald-700 bg-emerald-50">
-                                                                edited
-                                                            </span>
-                                                        )}
-                                                    </h3>
-                                                    <div className="flex flex-wrap items-center gap-2">
-                                                        {!isEditingFeedback ? (
-                                                            <button
-                                                                type="button"
-                                                                onClick={handleStartEditFeedback}
-                                                                className="px-2.5 py-1 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50"
-                                                            >
-                                                                编辑
-                                                            </button>
-                                                        ) : (
+                                                <div className={`border border-gray-200 rounded-lg p-4 ${defaultExportFeedbackSectionClass}`.trim()}>
+                                                    <ReportSectionHeader
+                                                        title="综合反馈"
+                                                        tone="violet"
+                                                        className="export-hidden mb-2"
+                                                        meta={(
                                                             <>
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={handleClearFeedbackOverride}
-                                                                    disabled={isSavingFeedback || !hasFeedbackOverride}
-                                                                    className="px-2.5 py-1 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-                                                                >
-                                                                    恢复原始
-                                                                </button>
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={handleCancelEditFeedback}
-                                                                    disabled={isSavingFeedback}
-                                                                    className="px-2.5 py-1 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-                                                                >
-                                                                    取消
-                                                                </button>
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={handleSaveFeedbackOverride}
-                                                                    disabled={isSavingFeedback || !feedbackDraft.trim()}
-                                                                    className="px-3 py-1 rounded-md bg-blue-600 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                                                                >
-                                                                    {isSavingFeedback ? '更新中...' : '完成更新'}
-                                                                </button>
+                                                                <div className="flex flex-wrap items-center gap-1.5">
+                                                                    {feedbackSourceTag && (
+                                                                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-gray-300 text-gray-600 uppercase">
+                                                                            {feedbackSourceTag}
+                                                                        </span>
+                                                                    )}
+                                                                    {hasFeedbackOverride && (
+                                                                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-emerald-200 text-emerald-700 bg-emerald-50">
+                                                                            edited
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                                <div className="flex flex-wrap items-center gap-2">
+                                                                    {!isEditingFeedback ? (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={handleStartEditFeedback}
+                                                                            className="px-2.5 py-1 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50"
+                                                                        >
+                                                                            编辑
+                                                                        </button>
+                                                                    ) : (
+                                                                        <>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={handleClearFeedbackOverride}
+                                                                                disabled={isSavingFeedback || !hasFeedbackOverride}
+                                                                                className="px-2.5 py-1 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                                                                            >
+                                                                                恢复原始
+                                                                            </button>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={handleCancelEditFeedback}
+                                                                                disabled={isSavingFeedback}
+                                                                                className="px-2.5 py-1 rounded-md border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                                                                            >
+                                                                                取消
+                                                                            </button>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={handleSaveFeedbackOverride}
+                                                                                disabled={isSavingFeedback || !feedbackDraft.trim()}
+                                                                                className="px-3 py-1 rounded-md bg-blue-600 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                                                                            >
+                                                                                {isSavingFeedback ? '更新中...' : '完成更新'}
+                                                                            </button>
+                                                                        </>
+                                                                    )}
+                                                                </div>
                                                             </>
                                                         )}
-                                                    </div>
-                                                </div>
+                                                    />
+                                                    <ReportSectionBodyStack className={`${feedbackSectionClass} ${defaultExportFeedbackBodyStackClass}`.trim()}>
                                                 {feedbackStatusHint && (
                                                     <div
-                                                        className={`mb-2 text-[11px] export-hidden ${
+                                                        className={`text-[11px] export-hidden ${
                                                             feedbackStatusHint.tone === 'warning'
                                                                 ? 'text-amber-700'
                                                                 : 'text-gray-500'
@@ -3001,15 +3556,13 @@ export default function ReportBuilder() {
                                                     </div>
                                                 )}
                                                 {hasFeedbackOverride && feedbackOverrideUpdatedAt > 0 && (
-                                                    <div className="mb-2 text-[11px] text-emerald-700 export-hidden">
+                                                    <div className="text-[11px] text-emerald-700 export-hidden">
                                                         已更新：{new Date(feedbackOverrideUpdatedAt * 1000).toLocaleString()}
                                                     </div>
                                                 )}
-                                                <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-gray-400">
-                                                    教师评价
-                                                </div>
+                                                <ReportSectionSubtitle>教师评价</ReportSectionSubtitle>
                                                 {!isEditingFeedback ? (
-                                                    <div data-export-feedback-content className="text-sm text-gray-700 whitespace-pre-line">
+                                                    <div data-export-feedback-content className={defaultExportFeedbackTextClass}>
                                                         {activeIntegratedFeedbackText || '暂无反馈。'}
                                                     </div>
                                                 ) : (
@@ -3123,6 +3676,7 @@ export default function ReportBuilder() {
                                                         </div>
                                                     </div>
                                                 )}
+                                                    </ReportSectionBodyStack>
                                             </div>
                                         )}
 
@@ -3153,25 +3707,29 @@ export default function ReportBuilder() {
                                             return (
                                                 <div className="border border-gray-200 rounded-lg p-4">
                                                     {/* 澶撮儴锛氬垎鏁?+ 鍥句緥 */}
-                                                    <div className="flex items-center justify-between mb-4">
-                                                        <h3 className="text-base font-bold flex items-center gap-2">
-                                                            〰️ 流利度分析
-                                                            <span className="text-2xl font-bold text-blue-500">{formatScoreCompact(fluencyScore)}%</span>
-                                                        </h3>
-                                                        <div className="flex gap-4 text-xs text-gray-600">
-                                                            <span className="flex items-center gap-1">
-                                                                <span className="inline-flex items-center rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[11px] font-semibold text-red-700">Long Pause</span>
-                                                                <span>停顿过长</span>
-                                                            </span>
-                                                        </div>
-                                                    </div>
+                                                    <ReportSectionHeader
+                                                        title="流利度分析"
+                                                        tone="indigo"
+                                                        meta={(
+                                                            <>
+                                                                <span className="text-2xl font-bold text-blue-500">{formatScoreCompact(fluencyScore)}%</span>
+                                                                <div className="flex gap-4 text-xs text-gray-600">
+                                                                    <span className="flex items-center gap-1">
+                                                                        <span className="inline-flex items-center rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[11px] font-semibold text-red-700">Long Pause</span>
+                                                                        <span>停顿过长</span>
+                                                                    </span>
+                                                                </div>
+                                                            </>
+                                                        )}
+                                                    />
+                                                    <ReportSectionBodyStack>
                                                     {lowConfidenceTimeline && (
-                                                        <div className="mb-3 text-xs text-slate-500">
+                                                        <div className="text-xs text-slate-500">
                                                             时间轴置信度较低，已隐藏 Missing break 标记。
                                                         </div>
                                                     )}
 
-                                                    <div className="grid grid-cols-3 gap-2 mb-3 text-center text-xs">
+                                                    <div className="grid grid-cols-3 gap-2 text-center text-xs">
                                                         <div className="rounded-md border border-slate-200 bg-slate-50 p-2">
                                                             <div className="font-semibold text-slate-800">{Number.isFinite(pausingSub) ? formatScoreCompact(pausingSub) : '--'}</div>
                                                             <div className="text-slate-500">Pausing</div>
@@ -3187,7 +3745,7 @@ export default function ReportBuilder() {
                                                     </div>
 
                                                     {/* 鏈楄鏂囨湰 + 鍋滈】鏍囪 */}
-                                                    <div className="bg-gray-50 rounded-lg p-4 mb-4 leading-loose text-base">
+                                                    <div className="bg-gray-50 rounded-lg p-4 leading-loose text-base">
                                                         {displayWords.map((word, idx) => (
                                                             <span key={idx}>
                                                                 <span className="text-gray-800">{normalizeDisplayWord(word.word)} </span>
@@ -3218,11 +3776,12 @@ export default function ReportBuilder() {
 
                                                     {/* 闂璇嶆彁绀?*/}
                                                     {badPauses.length > 0 && (
-                                                        <div className="mt-3 p-2 bg-red-50 rounded-lg text-sm text-red-700">
+                                                        <div className="p-2 bg-red-50 rounded-lg text-sm text-red-700">
                                                             卡顿位置: {badPauses.slice(0, 5).map(w => `"${normalizeDisplayWord(w.word)}"`).join('、')}
                                                             {badPauses.length > 5 && ` 等${badPauses.length}处`}
                                                         </div>
                                                     )}
+                                                    </ReportSectionBodyStack>
                                                 </div>
                                             );
                                         })()}
@@ -3270,31 +3829,35 @@ export default function ReportBuilder() {
                                             return (
                                                 <div className="border border-gray-200 rounded-lg p-4">
                                                     {/* 澶撮儴 */}
-                                                    <div className="flex items-center justify-between mb-4">
-                                                        <h3 className="text-base font-bold flex items-center gap-2">
-                                                            🗣️ 重弱与节奏提示
-                                                            <span className="text-2xl font-bold text-purple-500">{formatScoreCompact(intonationScore)}%</span>
-                                                        </h3>
-                                                        <div className="flex gap-4 text-xs text-gray-600">
-                                                            <span className="flex items-center gap-1">
-                                                                <span className="w-3 h-3 rounded-full bg-green-500"></span> 绿色：自然
-                                                            </span>
-                                                            <span className="flex items-center gap-1">
-                                                                <span className="w-3 h-3 rounded-full bg-red-500"></span> 红色：需调整
-                                                            </span>
-                                                            <span className="flex items-center gap-1">
-                                                                <span className="w-2 h-2 rounded-full bg-gray-400"></span> 灰色：轻读
-                                                            </span>
-                                                        </div>
-                                                    </div>
-                                                    <div className="mb-3 text-[11px] text-gray-500">
-                                                        大球表示相对更突出，小球表示相对更轻。红色表示该处的重弱处理还可调整。
+                                                    <ReportSectionHeader
+                                                        title="语调分析"
+                                                        tone="emerald"
+                                                        meta={(
+                                                            <>
+                                                                <span className="text-2xl font-bold text-purple-500">{formatScoreCompact(intonationScore)}%</span>
+                                                                <div className="flex gap-4 text-xs text-gray-600">
+                                                                    <span className="flex items-center gap-1">
+                                                                        <span className="w-3 h-3 rounded-full bg-green-500"></span> 绿色：自然
+                                                                    </span>
+                                                                    <span className="flex items-center gap-1">
+                                                                        <span className="w-3 h-3 rounded-full bg-red-500"></span> 红色：需调整
+                                                                    </span>
+                                                                    <span className="flex items-center gap-1">
+                                                                        <span className="w-2 h-2 rounded-full bg-gray-400"></span> 灰色：轻读
+                                                                    </span>
+                                                                </div>
+                                                            </>
+                                                        )}
+                                                    />
+                                                    <ReportSectionBodyStack className="space-y-3.5">
+                                                    <div className="text-[11px] text-gray-500">
+                                                        重弱与节奏提示：大球表示相对更突出，小球表示相对更轻。红色表示该处的重弱处理还可调整。
                                                     </div>
                                                     {intonation?.best_sentence ? (
                                                         <div className="space-y-4">
                                                             {/* 鏈€浣冲彞瀛?*/}
                                                             <div className="bg-green-50 rounded-lg p-3">
-                                                                <div className="text-xs text-green-600 font-medium mb-2">✅ 节奏自然的一句</div>
+                                                                <div className="text-xs text-green-600 font-medium mb-2">? 节奏自然的一句</div>
                                                                 {renderBouncingBalls(intonation.best_sentence.words)}
                                                                 <div className="text-xs text-gray-500 mt-2">{intonation.best_sentence.tip}</div>
                                                             </div>
@@ -3302,7 +3865,7 @@ export default function ReportBuilder() {
                                                             {/* 闇€鏀硅繘鍙ュ瓙 */}
                                                             {intonation.problem_sentences?.slice(0, 2).map((ps, idx) => (
                                                                 <div key={idx} className="bg-yellow-50 rounded-lg p-3">
-                                                                    <div className="text-xs text-yellow-700 font-medium mb-2">🔧 最值得调整的一句</div>
+                                                                    <div className="text-xs text-yellow-700 font-medium mb-2">?? 最值得调整的一句</div>
                                                                     {renderBouncingBalls(ps.words)}
                                                                     <div className="text-xs text-orange-600 mt-2">{ps.tip}</div>
                                                                 </div>
@@ -3311,6 +3874,7 @@ export default function ReportBuilder() {
                                                     ) : (
                                                         <div className="text-gray-500 text-sm">暂无可分析的语调数据（请检查音频清晰度后重试）。</div>
                                                     )}
+                                                    </ReportSectionBodyStack>
                                                 </div>
                                             );
                                         })()}
@@ -3318,20 +3882,22 @@ export default function ReportBuilder() {
                                         {/* 瀹屾暣搴﹀垎鏋?*/}
                                         {moduleId === 'completeness' && (
                                             <div className="border border-gray-200 rounded-lg p-4">
-                                                <h3 className="text-base font-bold mb-2">📝 完整度分析</h3>
+                                                <ReportSectionHeader title="完整度分析" tone="amber" className="mb-2" />
                                                 {reportData.analysis.missing_words?.length > 0 ? (
-                                                    <div>
-                                                        <div className="text-sm text-gray-600 mb-1">漏读词汇:</div>
-                                                        <div className="flex flex-wrap gap-2">
-                                                            {reportData.analysis.missing_words.map((word, idx) => (
-                                                                <span key={idx} className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-sm">
-                                                                    {word}
-                                                                </span>
-                                                            ))}
+                                                    <ReportSectionBodyStack className="space-y-2.5">
+                                                        <div>
+                                                            <ReportSectionSubtitle className="mb-1">漏读词汇</ReportSectionSubtitle>
+                                                            <div className="flex flex-wrap gap-2">
+                                                                {reportData.analysis.missing_words.map((word, idx) => (
+                                                                    <span key={idx} className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-sm">
+                                                                        {word}
+                                                                    </span>
+                                                                ))}
+                                                            </div>
                                                         </div>
                                                         {completenessScriptMap.length > 0 && (
-                                                            <div className="mt-3 p-3 bg-gray-50 rounded-lg">
-                                                                <div className="text-xs text-gray-500 mb-1">漏词位置（脚本文本）</div>
+                                                            <div className="p-3 bg-gray-50 rounded-lg">
+                                                                <ReportSectionSubtitle className="mb-1">漏词位置（脚本文本）</ReportSectionSubtitle>
                                                                 <div className="flex flex-wrap gap-1 leading-relaxed">
                                                                     {completenessScriptMap.map((item, idx) => (
                                                                         <span
@@ -3344,9 +3910,9 @@ export default function ReportBuilder() {
                                                                 </div>
                                                             </div>
                                                         )}
-                                                    </div>
+                                                    </ReportSectionBodyStack>
                                                 ) : (
-                                                    <div className="text-green-600 text-sm">✅ 朗读完整，无漏读词汇</div>
+                                                    <div className="text-green-600 text-sm">? 朗读完整，无漏读词汇</div>
                                                 )}
                                             </div>
                                         )}
@@ -3354,24 +3920,26 @@ export default function ReportBuilder() {
                                         {/* 杩熺枒鍒嗘瀽 */}
                                         {moduleId === 'hesitation' && (
                                             <div className="border border-gray-200 rounded-lg p-4">
-                                                <h3 className="text-base font-bold mb-2">⏱️ 迟疑分析</h3>
+                                                <ReportSectionHeader title="迟疑分析" tone="slate" className="mb-2" />
                                                 {reportData.analysis.hesitations ? (
-                                                    <div className="grid grid-cols-3 gap-2 text-center">
-                                                        <div className="p-2 bg-gray-50 rounded">
-                                                            <div className="text-lg font-bold text-blue-600">{reportData.analysis.hesitations.total_count}</div>
-                                                            <div className="text-xs text-gray-500">总迟疑次数</div>
+                                                    <ReportSectionBodyStack>
+                                                        <div className="grid grid-cols-3 gap-2 text-center">
+                                                            <div className="p-2 bg-gray-50 rounded">
+                                                                <div className="text-lg font-bold text-blue-600">{reportData.analysis.hesitations.total_count}</div>
+                                                                <div className="text-xs text-gray-500">总迟疑次数</div>
+                                                            </div>
+                                                            <div className="p-2 bg-gray-50 rounded">
+                                                                <div className="text-lg font-bold text-yellow-600">{reportData.analysis.hesitations.filler_count}</div>
+                                                                <div className="text-xs text-gray-500">填充词</div>
+                                                            </div>
+                                                            <div className="p-2 bg-gray-50 rounded">
+                                                                <div className="text-lg font-bold text-red-600">{reportData.analysis.hesitations.long_pause_count}</div>
+                                                                <div className="text-xs text-gray-500">长停顿</div>
+                                                            </div>
                                                         </div>
-                                                        <div className="p-2 bg-gray-50 rounded">
-                                                            <div className="text-lg font-bold text-yellow-600">{reportData.analysis.hesitations.filler_count}</div>
-                                                            <div className="text-xs text-gray-500">填充词</div>
-                                                        </div>
-                                                        <div className="p-2 bg-gray-50 rounded">
-                                                            <div className="text-lg font-bold text-red-600">{reportData.analysis.hesitations.long_pause_count}</div>
-                                                            <div className="text-xs text-gray-500">长停顿</div>
-                                                        </div>
-                                                    </div>
+                                                    </ReportSectionBodyStack>
                                                 ) : (
-                                                    <div className="text-green-600 text-sm">✅ 流利朗读，无明显迟疑</div>
+                                                    <div className="text-green-600 text-sm">? 流利朗读，无明显迟疑</div>
                                                 )}
                                             </div>
                                         )}
@@ -3383,8 +3951,9 @@ export default function ReportBuilder() {
                                         拖拽左侧模块到此处
                                     </div>
                                 )}
+                                </div>
 
-                                    <div className="report-footer text-center text-xs text-gray-400 pt-3 border-t border-gray-200">
+                                    <div className="report-footer mt-6 text-center text-xs text-gray-400 pt-3 border-t border-gray-200">
                                         Designed by Leo © 2026
                                     </div>
                                 </div>
@@ -3400,11 +3969,16 @@ export default function ReportBuilder() {
                     background: #ffffff;
                     position: relative;
                     overflow: hidden;
+                    box-sizing: border-box;
                 }
                 .report-content-surface {
-                    min-height: calc(297mm - 24mm);
+                    min-height: calc(297mm - 16mm);
                     position: relative;
                     z-index: 1;
+                    flex: 1;
+                    display: flex;
+                    flex-direction: column;
+                    box-sizing: border-box;
                 }
                 .report-template-bg {
                     position: absolute;
@@ -3459,11 +4033,16 @@ export default function ReportBuilder() {
                     border-radius: 0;
                     box-shadow: none;
                     min-height: 100%;
+                    flex: 1;
                 }
 
                 @media print {
                     @page { size: A4; margin: 8mm; }
-                    html, body { width: 210mm; }
+                    html, body {
+                        width: auto;
+                        margin: 0;
+                        padding: 0;
+                    }
                     body {
                         background: white !important;
                         -webkit-print-color-adjust: exact;
@@ -3475,7 +4054,9 @@ export default function ReportBuilder() {
 
                     /* Print canvas and section rhythm */
                     .report-print-root {
-                        width: auto !important;
+                        width: 194mm !important;
+                        max-width: 194mm !important;
+                        box-sizing: border-box !important;
                         min-height: auto !important;
                         background: white !important;
                         padding: 0 !important;
@@ -3642,6 +4223,13 @@ export default function ReportBuilder() {
         </div>
     );
 }
+
+
+
+
+
+
+
 
 
 
